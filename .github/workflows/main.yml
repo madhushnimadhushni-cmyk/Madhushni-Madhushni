@@ -1,0 +1,149 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Install Capacitor
+        run: npm install --legacy-peer-deps --no-audit --no-fund --no-save @capacitor/core@^8 @capacitor/cli@^8 @capacitor/android@^8 @capacitor/app@^8
+
+      - name: Create Capacitor config
+        run: |
+          cat > capacitor.config.ts <<'EOF'
+          import type { CapacitorConfig } from '@capacitor/cli';
+
+          const config: CapacitorConfig = {
+            appId: 'com.sltiktok.app',
+            appName: 'SL TIKTOK',
+            webDir: 'dist',
+            server: {
+              androidScheme: 'https',
+            },
+            android: {
+              allowMixedContent: true,
+            },
+          };
+
+          export default config;
+          EOF
+
+      - name: Initialize Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Android permissions, version, and app icons
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            const manifestPath = path.join("android", "app", "src", "main", "AndroidManifest.xml");
+            let manifest = fs.readFileSync(manifestPath, "utf8");
+
+            const requiredPermissions = [
+              "android.permission.INTERNET",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+            ];
+
+            for (const perm of requiredPermissions) {
+              const tag = `<uses-permission android:name="${perm}" />`;
+              if (!manifest.includes(perm)) {
+                manifest = manifest.replace("</manifest>", `    ${tag}\n</manifest>`);
+              }
+            }
+
+            if (!manifest.includes("android:usesCleartextTraffic")) {
+              manifest = manifest.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"");
+            }
+
+            fs.writeFileSync(manifestPath, manifest, "utf8");
+
+            const gradlePath = path.join("android", "app", "build.gradle");
+            if (fs.existsSync(gradlePath)) {
+              const runNum = Math.max(2, Number(process.env.GITHUB_RUN_NUMBER || 2));
+              let gradle = fs.readFileSync(gradlePath, "utf8");
+              gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${runNum}`);
+              gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "2.5.${runNum}"`);
+              fs.writeFileSync(gradlePath, gradle, "utf8");
+            }
+
+            const resDir = path.join("android", "app", "src", "main", "res");
+            const anyDpiDir = path.join(resDir, "mipmap-anydpi-v26");
+            if (fs.existsSync(anyDpiDir)) {
+              for (const xmlFile of ["ic_launcher.xml", "ic_launcher_round.xml"]) {
+                const target = path.join(anyDpiDir, xmlFile);
+                if (fs.existsSync(target)) fs.unlinkSync(target);
+              }
+            }
+
+            const icon192 = path.join("public", "pwa-192x192.png");
+            const icon512 = path.join("public", "pwa-512x512.png");
+            const densities = [
+              ["mipmap-mdpi", icon192],
+              ["mipmap-hdpi", icon192],
+              ["mipmap-xhdpi", icon192],
+              ["mipmap-xxhdpi", icon512],
+              ["mipmap-xxxhdpi", icon512],
+            ];
+
+            for (const [folder, srcIcon] of densities) {
+              if (!fs.existsSync(srcIcon)) continue;
+              const destDir = path.join(resDir, folder);
+              if (fs.existsSync(destDir)) {
+                fs.copyFileSync(srcIcon, path.join(destDir, "ic_launcher.png"));
+                fs.copyFileSync(srcIcon, path.join(destDir, "ic_launcher_round.png"));
+              }
+            }
+          '
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SL-TIKTOK-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

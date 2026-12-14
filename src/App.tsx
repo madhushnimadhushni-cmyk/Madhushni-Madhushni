@@ -7,6 +7,7 @@ import {
   ensureUserProfile,
   observePlatformConfig,
   observeUserProfile,
+  publishVideoPost,
   purchaseCoinsInFirestore,
   updateUserLanguage,
 } from './services/firestoreService';
@@ -64,10 +65,12 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { RechargeModal } from './components/RechargeModal';
 import { WithdrawModal } from './components/WithdrawModal';
-import { CreatorStudioModal } from './components/CreatorStudioModal';
+import { CreatorStudioModal, CreatorStudioTab } from './components/CreatorStudioModal';
 import { OwnerAdminModal } from './components/OwnerAdminModal';
 import { SearchScreen } from './components/SearchScreen';
 import { initThemeOnBoot } from './services/preferencesService';
+import { recordMissionActivity } from './services/creatorRewardsService';
+import { YouTubeEditPreset } from './services/youtubeSearchService';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -89,6 +92,8 @@ export default function App() {
   const [rechargeOpen, setRechargeOpen] = useState(false);
   const [withdrawOpen, setWithdrawOpen] = useState(false);
   const [creatorStudioOpen, setCreatorStudioOpen] = useState(false);
+  const [creatorStudioInitialTab, setCreatorStudioInitialTab] =
+    useState<CreatorStudioTab>('rewards');
   const [ownerAdminOpen, setOwnerAdminOpen] = useState(
     () => window.location.pathname === '/owner-vault'
   );
@@ -98,7 +103,8 @@ export default function App() {
     mode: 'camera' | 'upload' | 'templates';
     templateId: string | null;
     sound?: MusicTrack | null;
-  }>({ mode: 'camera', templateId: null, sound: null });
+    editMedia?: YouTubeEditPreset | null;
+  }>({ mode: 'camera', templateId: null, sound: null, editMedia: null });
   const [recentlyPublishedPosts, setRecentlyPublishedPosts] = useState<VideoPost[]>([]);
   const [backgroundUpload, setBackgroundUpload] = useState<BackgroundUploadJob | null>(null);
   const lastUploadPayloadRef = useRef<PendingVideoPublishPayload | null>(null);
@@ -112,7 +118,9 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const maintenanceTapRef = useRef<{ count: number; lastTap: number }>({ count: 0, lastTap: 0 });
   const verifyingPaymentRef = useRef<string | null>(null);
-  const navBackStackRef = useRef<Array<{ tab: MainTab; selectedVideoId: string | null }>>([]);
+  const navBackStackRef = useRef<
+    Array<{ tab: MainTab; selectedVideoId: string | null; searchQuery?: string }>
+  >([]);
   const backCoordinatorRef = useRef(createBackPressCoordinator(2400));
   const languageRef = useRef<LanguageCode>(language);
   languageRef.current = language;
@@ -139,11 +147,20 @@ export default function App() {
     }, 2800);
   };
 
-  const pushNavSnapshot = (tab = activeTab, vidId = selectedVideoId) => {
+  const pushNavSnapshot = (
+    tab = activeTab,
+    vidId = selectedVideoId,
+    searchQuery?: string
+  ) => {
     const stack = navBackStackRef.current;
     const top = stack[stack.length - 1];
-    if (!top || top.tab !== tab || top.selectedVideoId !== vidId) {
-      stack.push({ tab, selectedVideoId: vidId });
+    if (
+      !top ||
+      top.tab !== tab ||
+      top.selectedVideoId !== vidId ||
+      top.searchQuery !== searchQuery
+    ) {
+      stack.push({ tab, selectedVideoId: vidId, searchQuery });
       if (stack.length > 25) stack.shift();
     }
     ensureBackHistoryGuard(true);
@@ -226,7 +243,7 @@ export default function App() {
     if (tabId === 'home') setSelectedVideoId(null);
     if (tabId === 'friends') setDiscoverTag(null);
     if (tabId === 'create') {
-      setCreatePreset({ mode: 'camera', templateId: null, sound: null });
+      setCreatePreset({ mode: 'camera', templateId: null, sound: null, editMedia: null });
     }
     setActiveTab(tabId);
   };
@@ -306,6 +323,10 @@ export default function App() {
       if (prevSnap) {
         setSelectedVideoId(prevSnap.selectedVideoId);
         setActiveTab(prevSnap.tab);
+        if (prevSnap.searchQuery) {
+          setSearchInitialQuery(prevSnap.searchQuery);
+          setSearchPageOpen(true);
+        }
         return true;
       }
 
@@ -328,7 +349,7 @@ export default function App() {
       if (outcome === 'handled') {
         window.setTimeout(() => {
           if (computeHasActiveLayer()) {
-            ensureBackHistoryGuard(true);
+            ensureBackHistoryGuard(false);
           }
         }, 0);
         return;
@@ -669,6 +690,7 @@ export default function App() {
 
         await new Promise((resolve) => window.setTimeout(resolve, 350));
 
+        recordMissionActivity(payload.creator.uid, 'publish_video', 1);
         setRecentlyPublishedPosts((prev) => [
           createdPost,
           ...prev.filter((p) => p.id !== createdPost.id),
@@ -1093,6 +1115,11 @@ export default function App() {
                 setSelectedVideoId(videoId);
                 setActiveTab('home');
               }}
+              onSearchOriginalTikTok={(q) => {
+                pushNavSnapshot(activeTab, selectedVideoId);
+                setSearchInitialQuery(q);
+                setSearchPageOpen(true);
+              }}
               onRequireAuth={(reason) => openAuthModal(reason)}
               onNotify={showToast}
             />
@@ -1105,6 +1132,7 @@ export default function App() {
               initialMode={createPreset.mode}
               initialTemplateId={createPreset.templateId}
               initialSound={createPreset.sound || null}
+              initialEditMedia={createPreset.editMedia || null}
               onStartBackgroundPublish={handleStartBackgroundPublish}
               onPublished={(vis, createdPost) => {
                 setRecentlyPublishedPosts((prev) => [
@@ -1241,8 +1269,14 @@ export default function App() {
             onChangeLanguage={handleChangeLanguage}
             onOpenRecharge={() => setRechargeOpen(true)}
             onOpenWithdraw={() => setWithdrawOpen(true)}
-            onNavigateCreatorStudio={() => setCreatorStudioOpen(true)}
-            onNavigateSettings={() => setActiveTab('settings')}
+            onNavigateCreatorStudio={(tab) => {
+              setCreatorStudioInitialTab(tab || 'rewards');
+              setCreatorStudioOpen(true);
+            }}
+            onNavigateSettings={() => {
+              pushNavSnapshot(activeTab, selectedVideoId);
+              setActiveTab('settings');
+            }}
             onNotify={showToast}
           />
         )}
@@ -1266,7 +1300,11 @@ export default function App() {
         {creatorStudioOpen && currentUser && (
           <CreatorStudioModal
             currentUser={currentUser}
-            onClose={() => setCreatorStudioOpen(false)}
+            initialTab={creatorStudioInitialTab}
+            onClose={() => {
+              setCreatorStudioOpen(false);
+              setCreatorStudioInitialTab('rewards');
+            }}
             onNotify={showToast}
           />
         )}
@@ -1298,19 +1336,58 @@ export default function App() {
             currentUser={currentUser}
             initialQuery={searchInitialQuery}
             onClose={() => setSearchPageOpen(false)}
-            onOpenReel={(videoId) => {
-              pushNavSnapshot(activeTab, selectedVideoId);
+            onOpenReel={(videoId, fromQuery) => {
+              pushNavSnapshot(activeTab, selectedVideoId, fromQuery);
               setSelectedVideoId(videoId);
               setActiveTab('home');
             }}
-            onOpenExternalVideo={(extPost) => {
-              pushNavSnapshot(activeTab, selectedVideoId);
+            onOpenExternalVideo={(extPost, fromQuery) => {
+              pushNavSnapshot(activeTab, selectedVideoId, fromQuery);
               setRecentlyPublishedPosts((prev) => [
                 extPost,
                 ...prev.filter((p) => p.id !== extPost.id),
               ]);
               setSelectedVideoId(extPost.id);
               setActiveTab('home');
+            }}
+            onPostYouTubeVideo={async (ytPost, fromQuery) => {
+              const creator = currentUser || getOrCreateGuestCreatorProfile();
+              const savedPost = await publishVideoPost(creator, {
+                videoUrl: ytPost.videoUrl,
+                thumbnailUrl: ytPost.thumbnailUrl,
+                caption: ytPost.caption,
+                visibility: 'PUBLIC',
+                soundTitle: ytPost.soundTitle,
+                soundUrl: ytPost.soundUrl,
+                soundCoverUrl: ytPost.soundCoverUrl,
+                durationMs: ytPost.durationMs,
+              }).catch(() => ytPost);
+              if (currentUser?.uid) {
+                recordMissionActivity(currentUser.uid, 'publish_video', 1);
+              }
+              pushNavSnapshot(activeTab, selectedVideoId, fromQuery);
+              setRecentlyPublishedPosts((prev) => [
+                savedPost,
+                ...prev.filter((p) => p.id !== savedPost.id),
+              ]);
+              setSelectedVideoId(savedPost.id);
+              setActiveTab('home');
+              showToast('YouTube clip posted to Home feed!');
+            }}
+            onEditYouTubeMedia={(preset, fromQuery) => {
+              pushNavSnapshot(activeTab, selectedVideoId, fromQuery);
+              setCreatePreset({
+                mode: 'camera',
+                templateId: null,
+                sound: null,
+                editMedia: preset,
+              });
+              setActiveTab('create');
+            }}
+            onUseSound={(track) => {
+              pushNavSnapshot(activeTab, selectedVideoId);
+              setCreatePreset({ mode: 'camera', templateId: null, sound: track, editMedia: null });
+              setActiveTab('create');
             }}
             onJoinLive={(roomId, isHost) => {
               if (!currentUser) {
@@ -1319,12 +1396,12 @@ export default function App() {
               }
               setLiveState({ roomId, isHost });
             }}
-            onStartChat={(user) => {
+            onStartChat={(user, fromQuery) => {
               if (!currentUser) {
                 openAuthModal('Sign in to send messages', 'inbox');
                 return;
               }
-              pushNavSnapshot(activeTab, selectedVideoId);
+              pushNavSnapshot(activeTab, selectedVideoId, fromQuery);
               setChatTargetUser(user);
               setActiveTab('inbox');
             }}

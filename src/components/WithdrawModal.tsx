@@ -12,6 +12,7 @@ import {
 } from '../services/monetizationService';
 import { validatePayoutDetails } from '../utils/monetizationHelpers';
 import { UserProfile } from '../types';
+import { useBackHandler } from '../utils/backNavigation';
 
 interface WithdrawModalProps {
   currentUser: UserProfile;
@@ -35,6 +36,8 @@ export function WithdrawModal({
   const [paypalEmail, setPaypalEmail] = useState(initialSettings.paypalEmail);
   const [payoneerEmail, setPayoneerEmail] = useState(initialSettings.payoneerEmail);
   const [submitting, setSubmitting] = useState(false);
+
+  useBackHandler(true, onClose, 60);
 
   useEffect(() => {
     setDiamonds(getUserDiamonds(currentUser));

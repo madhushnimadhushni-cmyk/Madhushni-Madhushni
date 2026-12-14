@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { MessageSquare, Play, Radio, Search, UserPlus } from 'lucide-react';
+import { ExternalLink, MessageSquare, Play, Radio, Search, UserPlus } from 'lucide-react';
 import {
   fetchActiveLiveRooms,
   getUserFollowingIds,
@@ -11,6 +11,7 @@ import {
 import { LanguageCode, LiveRoom, UserProfile, VideoPost } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
 import { BannerAdSlot } from './BannerAdSlot';
+import { useBackHandler } from '../utils/backNavigation';
 
 interface DiscoverScreenProps {
   currentUser: UserProfile | null;
@@ -19,6 +20,7 @@ interface DiscoverScreenProps {
   onJoinLive: (roomId: string, isHost: boolean) => void;
   onStartChat: (otherUser: UserProfile) => void;
   onOpenReel: (videoId: string) => void;
+  onSearchOriginalTikTok?: (query: string) => void;
   onRequireAuth: (reason?: string) => void;
   onNotify?: (msg: string) => void;
 }
@@ -32,6 +34,7 @@ export function DiscoverScreen({
   onJoinLive,
   onStartChat,
   onOpenReel,
+  onSearchOriginalTikTok,
   onRequireAuth,
   onNotify,
 }: DiscoverScreenProps) {
@@ -60,6 +63,15 @@ export function DiscoverScreen({
       setLoading(false);
     }
   };
+
+  useBackHandler(
+    queryText.trim().length > 0,
+    () => {
+      setQueryText('');
+      void runSearch('');
+    },
+    22
+  );
 
   useEffect(() => {
     runSearch(initialTag ? `#${initialTag}` : '');
@@ -97,10 +109,26 @@ export function DiscoverScreen({
                 setQueryText(e.target.value);
                 runSearch(e.target.value);
               }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && queryText.trim() && onSearchOriginalTikTok) {
+                  e.preventDefault();
+                  onSearchOriginalTikTok(queryText.trim());
+                }
+              }}
               placeholder={t.discoverPlaceholder}
               className="w-full min-h-[44px] bg-[#141418] border border-white/10 rounded-xl pl-11 pr-4 text-sm text-white placeholder:text-[#A1A1AA] focus:outline-none focus:border-[#E51937]"
             />
           </div>
+          {onSearchOriginalTikTok && (
+            <button
+              type="button"
+              onClick={() => onSearchOriginalTikTok(queryText.trim())}
+              className="min-h-[44px] px-4 py-2.5 bg-[#141418] hover:bg-[#1E1E24] border border-[#20D5EC]/40 text-[#20D5EC] text-xs font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>{queryText.trim() ? 'Search Original TikTok' : 'Original TikTok Search'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

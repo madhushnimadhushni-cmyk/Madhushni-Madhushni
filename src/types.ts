@@ -154,7 +154,8 @@ export type TransactionType =
   | 'VIDEO_BOOST'
   | 'VERIFIED_BADGE'
   | 'PAYOUT_FEE'
-  | 'CREATOR_SUBSCRIPTION';
+  | 'CREATOR_SUBSCRIPTION'
+  | 'CREATOR_REWARD_EARNED';
 
 export interface CreatorSubscription {
   id: string;

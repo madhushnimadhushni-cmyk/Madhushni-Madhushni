@@ -110,6 +110,7 @@ export function useBackHandler(active: boolean, onBack: () => void, priority = 1
       onBack: () => onBackRef.current(),
     };
     activeHandlers.push(entry);
+    ensureBackHistoryGuard(true);
     notifyLayerListeners();
 
     return () => {

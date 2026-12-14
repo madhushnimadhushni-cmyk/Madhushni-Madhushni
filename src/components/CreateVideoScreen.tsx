@@ -16,6 +16,7 @@ import {
   Timer,
   Upload,
   X,
+  Youtube,
   Zap,
 } from 'lucide-react';
 import { APP_TEMPLATES, CAPCUT_TEMPLATES } from '../lib/templateData';
@@ -33,6 +34,13 @@ import { MusicLibraryModal } from './MusicLibraryModal';
 import { CreateEditorStep } from './CreateEditorStep';
 import { CreatePostStep } from './CreatePostStep';
 import { useBackHandler } from '../utils/backNavigation';
+import { recordMissionActivity } from '../services/creatorRewardsService';
+import {
+  searchYouTube,
+  YouTubeEditPreset,
+  YouTubeSearchVideo,
+} from '../services/youtubeSearchService';
+import { YouTubeImportModal } from './YouTubeImportModal';
 import {
   CAMERA_FILTERS,
   CameraDurationMode,
@@ -59,6 +67,7 @@ interface CreateVideoScreenProps {
   initialMode?: 'camera' | 'upload' | 'templates';
   initialTemplateId?: string | null;
   initialSound?: MusicTrack | null;
+  initialEditMedia?: YouTubeEditPreset | null;
   onStartBackgroundPublish?: (payload: PendingVideoPublishPayload) => void;
   onPublished: (visibility: 'PUBLIC' | 'FRIENDS' | 'PRIVATE', createdPost: VideoPost) => void;
   onBack: () => void;
@@ -71,6 +80,7 @@ export function CreateVideoScreen({
   initialMode = 'camera',
   initialTemplateId = null,
   initialSound = null,
+  initialEditMedia = null,
   onStartBackgroundPublish,
   onPublished,
   onBack,
@@ -78,7 +88,7 @@ export function CreateVideoScreen({
 }: CreateVideoScreenProps) {
   const t = TRANSLATIONS[language];
   const [step, setStep] = useState<'camera' | 'edit' | 'post' | 'textStory' | 'tiktokImport'>(() =>
-    initialMode === 'templates' ? 'tiktokImport' : 'camera'
+    initialEditMedia ? 'edit' : initialMode === 'templates' ? 'tiktokImport' : 'camera'
   );
   const [bottomTab, setBottomTab] = useState<'CAMERA' | 'TEMPLATES'>(() =>
     initialMode === 'templates' ? 'TEMPLATES' : 'CAMERA'
@@ -114,6 +124,12 @@ export function CreateVideoScreen({
   const [tiktokResolvedSound, setTiktokResolvedSound] = useState<string | null>(null);
   const [tiktokResolveError, setTiktokResolveError] = useState<string | null>(null);
   const [capcutPromptOpen, setCapcutPromptOpen] = useState(false);
+
+  // YouTube Search & Import inside Create Hub
+  const [ytQuery, setYtQuery] = useState('');
+  const [ytSearching, setYtSearching] = useState(false);
+  const [ytResults, setYtResults] = useState<YouTubeSearchVideo[]>([]);
+  const [selectedYtVideo, setSelectedYtVideo] = useState<YouTubeSearchVideo | null>(null);
 
   // Edit state
   const [textOverlay, setTextOverlay] = useState('');
@@ -176,8 +192,65 @@ export function CreateVideoScreen({
     35
   );
 
+  const applyEditPreset = (preset: YouTubeEditPreset) => {
+    const hasTags = preset.title.includes('#youtube') || preset.title.includes('#sltiktok');
+    setCaption((hasTags ? preset.title : `${preset.title} #youtube #sltiktok`).slice(0, 480));
+    setCoverThumbnailUrl(preset.thumbUrl || '');
+    setTiktokResolvedThumb(preset.thumbUrl || null);
+    setTiktokResolvedSound(`${preset.title} · ${preset.author}`.slice(0, 120));
+    setElapsedSec(Math.max(5, preset.durationSec || 15));
+    setTrimStartSec(0);
+    setTrimEndSec(Math.max(5, preset.durationSec || 15));
+
+    if (preset.audioFile) {
+      const audUrl = URL.createObjectURL(preset.audioFile);
+      setSelectedTrack({
+        id: `yt_local_aud_${Date.now()}`,
+        title: preset.title.slice(0, 80),
+        artist: preset.author.slice(0, 60),
+        coverUrl: preset.thumbUrl || STARTER_VISUALS.avatar,
+        previewUrl: audUrl,
+        durationMs: Math.max(10000, (preset.durationSec || 30) * 1000),
+      });
+    } else if (preset.soundUrl) {
+      setSelectedTrack({
+        id: `yt_aud_${Date.now()}`,
+        title: preset.title.slice(0, 80),
+        artist: preset.author.slice(0, 60),
+        coverUrl: preset.thumbUrl || STARTER_VISUALS.avatar,
+        previewUrl: preset.soundUrl,
+        durationMs: Math.max(10000, (preset.durationSec || 30) * 1000),
+      });
+    }
+
+    if (preset.file) {
+      processIncomingFile(preset.file);
+      return;
+    }
+
+    const vidUrl = preset.videoUrl || '';
+    if (vidUrl) {
+      setTiktokResolvedVideoUrl(vidUrl);
+      setSelectedBlob(null);
+      setSelectedIsImage(false);
+      setIsTemplateReady(false);
+      setPreviewUrl(vidUrl);
+      setStep('edit');
+    } else if (preset.thumbUrl) {
+      setTiktokResolvedVideoUrl(null);
+      setSelectedBlob(null);
+      setSelectedIsImage(true);
+      setPreviewUrl(preset.thumbUrl);
+      setStep('edit');
+    }
+  };
+
   useEffect(() => {
     if (initialSound) setSelectedTrack(initialSound);
+    if (initialEditMedia) {
+      applyEditPreset(initialEditMedia);
+      return;
+    }
     if (initialTemplateId || initialMode === 'templates') {
       const found = APP_TEMPLATES.find((tpl) => tpl.id === initialTemplateId) || APP_TEMPLATES[0];
       setSelectedTemplate(found);
@@ -191,7 +264,7 @@ export function CreateVideoScreen({
       setStep('camera');
       setBottomTab('CAMERA');
     }
-  }, [initialTemplateId, initialMode, initialSound]);
+  }, [initialTemplateId, initialMode, initialSound, initialEditMedia]);
 
   const stopCamera = () => {
     if (studioAnimRef.current) {
@@ -751,6 +824,7 @@ export function CreateVideoScreen({
         return;
       }
 
+      recordMissionActivity(currentUser.uid, 'publish_video', 1);
       setPublishing(false);
       onNotify('Posted to Home feed!');
       onPublished(visibility, createdPost);
@@ -1226,6 +1300,80 @@ export function CreateVideoScreen({
                 Supports MP4, WebM, MOV, or photos directly from your device gallery.
               </p>
             </div>
+
+            {/* Search & Import Directly from YouTube (Videos & Songs) */}
+            <div className="space-y-3 bg-black border border-white/10 rounded-xl p-4">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-bold text-white flex items-center gap-1.5">
+                  <Youtube className="w-4 h-4 text-[#FF0000]" />
+                  <span>Search &amp; Import YouTube Video or Song</span>
+                </label>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={ytQuery}
+                  onChange={(e) => setYtQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (!ytQuery.trim()) return;
+                      setYtSearching(true);
+                      searchYouTube(ytQuery.trim())
+                        .then((r) => setYtResults(r.videos))
+                        .finally(() => setYtSearching(false));
+                    }
+                  }}
+                  placeholder="Search YouTube songs, videos, or paste link..."
+                  className="flex-1 min-h-[42px] bg-[#141418] border border-white/10 rounded-xl px-3 text-xs text-white placeholder:text-[#A1A1AA] focus:outline-none focus:border-[#FF0000]"
+                />
+                <button
+                  type="button"
+                  disabled={ytSearching}
+                  onClick={() => {
+                    const q = ytQuery.trim() || 'Sinhala trending songs';
+                    setYtSearching(true);
+                    searchYouTube(q)
+                      .then((r) => setYtResults(r.videos))
+                      .finally(() => setYtSearching(false));
+                  }}
+                  className="px-4 min-h-[42px] bg-[#FF0000] hover:bg-red-600 disabled:opacity-50 text-white text-xs font-bold rounded-xl cursor-pointer flex items-center gap-1.5 shrink-0"
+                >
+                  {ytSearching ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+                  <span>{ytSearching ? 'Searching...' : 'YouTube'}</span>
+                </button>
+              </div>
+
+              {ytResults.length > 0 && (
+                <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                  {ytResults.slice(0, 8).map((yt) => (
+                    <button
+                      key={yt.videoId}
+                      type="button"
+                      onClick={() => setSelectedYtVideo(yt)}
+                      className="w-full flex items-center gap-2.5 p-2 rounded-xl bg-[#141418] hover:bg-[#1E1E24] border border-white/10 text-left cursor-pointer transition-colors"
+                    >
+                      <img
+                        src={yt.thumbnailUrl}
+                        alt={yt.title}
+                        referrerPolicy="no-referrer"
+                        className="w-16 h-10 rounded-lg object-cover bg-zinc-900 shrink-0"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-xs font-semibold text-white line-clamp-1">{yt.title}</p>
+                        <p className="text-[10px] text-[#A1A1AA] truncate">
+                          {yt.channelTitle}
+                          {yt.durationText ? ` · ${yt.durationText}` : ''}
+                        </p>
+                      </div>
+                      <span className="px-2 py-1 rounded-lg bg-[#FE2C55] text-white text-[10px] font-bold shrink-0">
+                        Use
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1357,6 +1505,35 @@ export function CreateVideoScreen({
           selectedTrack={selectedTrack}
           onSelectTrack={setSelectedTrack}
           onClose={() => setShowMusicModal(false)}
+        />
+      )}
+
+      {selectedYtVideo && (
+        <YouTubeImportModal
+          video={selectedYtVideo}
+          currentUser={currentUser}
+          onClose={() => setSelectedYtVideo(null)}
+          onPostDirectly={async (ytPost) => {
+            setSelectedYtVideo(null);
+            const published = await publishVideoPost(currentUser, {
+              videoUrl: ytPost.videoUrl,
+              thumbnailUrl: ytPost.thumbnailUrl,
+              caption: ytPost.caption,
+              visibility: 'PUBLIC',
+              soundTitle: ytPost.soundTitle,
+              soundUrl: ytPost.soundUrl,
+              soundCoverUrl: ytPost.soundCoverUrl,
+              durationMs: ytPost.durationMs,
+            });
+            recordMissionActivity(currentUser.uid, 'publish_video', 1);
+            onNotify('YouTube clip posted to Home feed!');
+            onPublished('PUBLIC', published);
+          }}
+          onEditMedia={(preset) => {
+            setSelectedYtVideo(null);
+            applyEditPreset(preset);
+          }}
+          onNotify={onNotify}
         />
       )}
     </div>

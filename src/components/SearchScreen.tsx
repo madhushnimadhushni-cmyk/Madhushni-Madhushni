@@ -14,9 +14,12 @@ import {
   Play,
   Radio,
   RotateCw,
+  Scissors,
   Search,
+  Send,
   UserPlus,
   X,
+  Youtube,
 } from 'lucide-react';
 import {
   fetchActiveLiveRooms,
@@ -28,39 +31,22 @@ import {
 } from '../services/firestoreService';
 import { LiveRoom, MusicTrack, UserProfile, VideoPost } from '../types';
 import { useBackHandler } from '../utils/backNavigation';
-
-interface TikTokSearchVideo {
-  id: string;
-  title: string;
-  coverUrl: string;
-  playUrl: string;
-  hdPlayUrl: string;
-  durationSec: number;
-  viewsCount: number;
-  likesCount: number;
-  commentsCount: number;
-  sharesCount: number;
-  musicTitle: string;
-  musicUrl: string;
-  authorId: string;
-  authorUsername: string;
-  authorDisplayName: string;
-  authorAvatarUrl: string;
-  tiktokWebUrl: string;
-}
-
-interface TikTokSearchUser {
-  uid: string;
-  username: string;
-  displayName: string;
-  avatarUrl: string;
-  bio: string;
-  verified: boolean;
-  followersCount: number;
-  likesCount: number;
-  videoCount: number;
-  tiktokProfileUrl: string;
-}
+import {
+  extractUniqueTikTokSounds,
+  fetchOriginalTikTokTrending,
+  isBackendProxyLikelyAvailable,
+  searchOriginalTikTok,
+  TikTokSearchUser,
+  TikTokSearchVideo,
+  toExternalVideoPost,
+} from '../services/tiktokSearchService';
+import {
+  fetchYouTubeTrending,
+  searchYouTube,
+  YouTubeEditPreset,
+  YouTubeSearchVideo,
+} from '../services/youtubeSearchService';
+import { YouTubeImportModal } from './YouTubeImportModal';
 
 function formatCompactCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -68,38 +54,17 @@ function formatCompactCount(n: number): string {
   return String(n);
 }
 
-function toExternalVideoPost(tv: TikTokSearchVideo): VideoPost {
-  const bestStream = tv.hdPlayUrl || tv.playUrl;
-  return {
-    id: `tt_${tv.id}`,
-    creatorId: `tt_${tv.authorId}`,
-    creatorUsername: tv.authorUsername || 'tiktok_creator',
-    creatorAvatarUrl: tv.authorAvatarUrl || STARTER_VISUALS.avatar,
-    videoUrl: `/api/tiktok/stream?url=${encodeURIComponent(bestStream)}`,
-    thumbnailUrl: tv.coverUrl || STARTER_VISUALS.colombo,
-    caption: tv.title || `TikTok clip by @${tv.authorUsername}`,
-    hashtags: ['tiktok'],
-    soundTitle: tv.musicTitle || `Original Sound - @${tv.authorUsername}`,
-    durationMs: Math.max(1000, (tv.durationSec || 15) * 1000),
-    viewsCount: tv.viewsCount || 0,
-    likesCount: tv.likesCount || 0,
-    dislikesCount: 0,
-    commentsCount: tv.commentsCount || 0,
-    savesCount: 0,
-    visibility: 'PUBLIC',
-    status: 'ACTIVE',
-    createdAt: null,
-  };
-}
-
 interface SearchScreenProps {
   currentUser: UserProfile | null;
   initialQuery?: string;
   onClose: () => void;
-  onOpenReel: (videoId: string) => void;
-  onOpenExternalVideo?: (post: VideoPost) => void;
+  onOpenReel: (videoId: string, fromQuery?: string) => void;
+  onOpenExternalVideo?: (post: VideoPost, fromQuery?: string) => void;
+  onPostYouTubeVideo?: (post: VideoPost, fromQuery?: string) => void;
+  onEditYouTubeMedia?: (preset: YouTubeEditPreset, fromQuery?: string) => void;
+  onUseSound?: (track: MusicTrack) => void;
   onJoinLive: (roomId: string, isHost: boolean) => void;
-  onStartChat: (user: UserProfile) => void;
+  onStartChat: (user: UserProfile, fromQuery?: string) => void;
   onRequireAuth: (reason?: string) => void;
   onNotify: (msg: string) => void;
 }
@@ -180,6 +145,9 @@ export function SearchScreen({
   onClose,
   onOpenReel,
   onOpenExternalVideo,
+  onPostYouTubeVideo,
+  onEditYouTubeMedia,
+  onUseSound,
   onJoinLive,
   onStartChat,
   onRequireAuth,
@@ -189,7 +157,8 @@ export function SearchScreen({
 
   const [queryText, setQueryText] = useState(initialQuery);
   const [submittedQuery, setSubmittedQuery] = useState(initialQuery.trim());
-  const [resultTab, setResultTab] = useState<'top' | 'tiktok' | 'videos' | 'users' | 'sounds'>('top');
+  const [queryTrail, setQueryTrail] = useState<string[]>([]);
+  const [resultTab, setResultTab] = useState<'top' | 'youtube' | 'tiktok' | 'videos' | 'users' | 'sounds'>('top');
 
   const [history, setHistory] = useState<string[]>(() => {
     try {
@@ -215,15 +184,36 @@ export function SearchScreen({
   const [matchedSounds, setMatchedSounds] = useState<MusicTrack[]>([]);
   const [tiktokVideos, setTiktokVideos] = useState<TikTokSearchVideo[]>([]);
   const [tiktokUsers, setTiktokUsers] = useState<TikTokSearchUser[]>([]);
+  const [usedDirectFallback, setUsedDirectFallback] = useState(false);
   const [trendingTikToks, setTrendingTikToks] = useState<TikTokSearchVideo[]>([]);
+  const [ytVideos, setYtVideos] = useState<YouTubeSearchVideo[]>([]);
+  const [trendingYouTube, setTrendingYouTube] = useState<YouTubeSearchVideo[]>([]);
+  const [activeYouTubeVideo, setActiveYouTubeVideo] = useState<YouTubeSearchVideo | null>(null);
   const [liveRooms, setLiveRooms] = useState<LivePreviewCard[]>(FALLBACK_LIVE_ROOMS);
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
 
   const [playingSoundId, setPlayingSoundId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
+  const tikTokSounds = useMemo(() => extractUniqueTikTokSounds(tiktokVideos), [tiktokVideos]);
+  const combinedSounds = useMemo(
+    () => [...tikTokSounds, ...matchedSounds],
+    [tikTokSounds, matchedSounds]
+  );
+
   useBackHandler(
-    submittedQuery.length > 0,
+    queryTrail.length > 0,
+    () => {
+      const prev = queryTrail[queryTrail.length - 1];
+      setQueryTrail((t) => t.slice(0, -1));
+      if (prev) {
+        void executeSearch(prev, undefined, { skipTrail: true });
+      }
+    },
+    46
+  );
+  useBackHandler(
+    submittedQuery.length > 0 && queryTrail.length === 0,
     () => {
       setSubmittedQuery('');
       setQueryText('');
@@ -244,15 +234,18 @@ export function SearchScreen({
     Promise.all([
       fetchActiveLiveRooms(),
       currentUser ? getUserFollowingIds(currentUser.uid) : Promise.resolve(new Set<string>()),
-      fetch('/api/tiktok/trending')
-        .then((r) => (r.ok ? r.json() : { videos: [] }))
-        .catch(() => ({ videos: [] })),
+      fetchOriginalTikTokTrending().catch(() => ({ videos: [], usedDirectFallback: false })),
+      fetchYouTubeTrending().catch(() => [] as YouTubeSearchVideo[]),
     ])
-      .then(([rooms, following, ttTrending]) => {
+      .then(([rooms, following, ttTrending, ytTrending]) => {
         if (!mounted) return;
         setFollowingIds(following);
         if (Array.isArray(ttTrending?.videos)) {
           setTrendingTikToks(ttTrending.videos);
+          if (ttTrending.usedDirectFallback) setUsedDirectFallback(true);
+        }
+        if (Array.isArray(ytTrending)) {
+          setTrendingYouTube(ytTrending);
         }
         if (rooms.length > 0) {
           const mapped: LivePreviewCard[] = rooms.map((r: LiveRoom, i: number) => ({
@@ -293,12 +286,17 @@ export function SearchScreen({
 
   const executeSearch = async (
     rawTerm: string,
-    preferredTab?: 'top' | 'tiktok' | 'videos' | 'users' | 'sounds'
+    preferredTab?: 'top' | 'youtube' | 'tiktok' | 'videos' | 'users' | 'sounds',
+    opts?: { skipTrail?: boolean }
   ) => {
     const term = rawTerm.trim();
     if (!term) {
+      setQueryTrail([]);
       setSubmittedQuery('');
       return;
+    }
+    if (!opts?.skipTrail && submittedQuery && submittedQuery.toLowerCase() !== term.toLowerCase()) {
+      setQueryTrail((prev) => [...prev.slice(-9), submittedQuery]);
     }
     setQueryText(term);
     setSubmittedQuery(term);
@@ -308,15 +306,23 @@ export function SearchScreen({
 
     try {
       const clean = term.toLowerCase().replace(/^[#@]/, '');
-      const [searchRes, feedVideos, itunesRes, tiktokRes] = await Promise.all([
+      const [searchRes, feedVideos, itunesRes, tiktokRes, ytRes] = await Promise.all([
         searchCreatorsAndTags(term).catch(() => ({ users: [] as UserProfile[], videos: [] as VideoPost[] })),
         fetchForYouFeed(40).catch(() => [] as VideoPost[]),
         fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&limit=10`)
           .then((r) => (r.ok ? r.json() : { results: [] }))
           .catch(() => ({ results: [] })),
-        fetch(`/api/tiktok/search?q=${encodeURIComponent(term)}`)
-          .then((r) => (r.ok ? r.json() : { videos: [], users: [] }))
-          .catch(() => ({ videos: [], users: [] })),
+        searchOriginalTikTok(term).catch(() => ({
+          videos: [] as TikTokSearchVideo[],
+          users: [] as TikTokSearchUser[],
+          query: term,
+          usedDirectFallback: false,
+        })),
+        searchYouTube(term).catch(() => ({
+          videos: [] as YouTubeSearchVideo[],
+          query: term,
+          usedDirectFallback: false,
+        })),
       ]);
 
       const localFeedMatches = feedVideos.filter(
@@ -339,6 +345,8 @@ export function SearchScreen({
 
       setTiktokVideos(Array.isArray(tiktokRes?.videos) ? tiktokRes.videos : []);
       setTiktokUsers(Array.isArray(tiktokRes?.users) ? tiktokRes.users : []);
+      setUsedDirectFallback(Boolean(tiktokRes?.usedDirectFallback));
+      setYtVideos(Array.isArray(ytRes?.videos) ? ytRes.videos : []);
 
       const tracks: MusicTrack[] = Array.isArray(itunesRes?.results)
         ? itunesRes.results
@@ -360,12 +368,15 @@ export function SearchScreen({
 
   const handleOpenTikTokClip = (tv: TikTokSearchVideo) => {
     audioRef.current?.pause();
-    const post = toExternalVideoPost(tv);
+    const post = toExternalVideoPost(tv, {
+      useProxy: !usedDirectFallback && isBackendProxyLikelyAvailable(),
+    });
+    const activeQ = submittedQuery;
     onClose();
     if (onOpenExternalVideo) {
-      onOpenExternalVideo(post);
+      onOpenExternalVideo(post, activeQ);
     } else {
-      onOpenReel(post.id);
+      onOpenReel(post.id, activeQ);
     }
   };
 
@@ -373,10 +384,15 @@ export function SearchScreen({
     e.stopPropagation();
     const bestUrl = tv.hdPlayUrl || tv.playUrl;
     const filename = `tiktok_${tv.authorUsername}_${tv.id}.mp4`;
-    const downloadUrl = `/api/tiktok/stream?url=${encodeURIComponent(bestUrl)}&download=1&filename=${encodeURIComponent(filename)}`;
+    const downloadUrl =
+      !usedDirectFallback && isBackendProxyLikelyAvailable()
+        ? `/api/tiktok/stream?url=${encodeURIComponent(bestUrl)}&download=1&filename=${encodeURIComponent(filename)}`
+        : bestUrl;
     const a = document.createElement('a');
     a.href = downloadUrl;
     a.download = filename;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -385,7 +401,7 @@ export function SearchScreen({
 
   useEffect(() => {
     if (initialQuery.trim()) {
-      executeSearch(initialQuery);
+      void executeSearch(initialQuery, undefined, { skipTrail: true });
     }
   }, [initialQuery]);
 
@@ -431,10 +447,18 @@ export function SearchScreen({
     <div className="fixed inset-0 z-50 bg-[#000000] text-white flex flex-col overflow-hidden">
       {/* 1. Top Search Bar */}
       <header className="px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 border-b border-white/10 flex items-center gap-2.5 bg-[#000000]">
-        {/* Left: Back arrow button (steps back from results to landing, then closes) */}
+        {/* Left: Back arrow button (steps back through queryTrail -> results -> landing -> close) */}
         <button
           type="button"
           onClick={() => {
+            if (queryTrail.length > 0) {
+              const prev = queryTrail[queryTrail.length - 1];
+              setQueryTrail((t) => t.slice(0, -1));
+              if (prev) {
+                void executeSearch(prev, undefined, { skipTrail: true });
+                return;
+              }
+            }
             if (submittedQuery) {
               setSubmittedQuery('');
               setQueryText('');
@@ -467,7 +491,7 @@ export function SearchScreen({
               setQueryText(val);
               if (!val.trim()) setSubmittedQuery('');
             }}
-            placeholder="Search SL & TikTok videos, people, or paste link..."
+            placeholder="Search SL, TikTok & YouTube videos, songs, or paste link..."
             className="flex-1 bg-transparent text-sm text-white placeholder:text-[#A1A1AA] focus:outline-none min-w-0"
           />
           {queryText && (
@@ -504,10 +528,11 @@ export function SearchScreen({
             <div className="flex items-center gap-2 border-b border-white/10 pb-2 overflow-x-auto no-scrollbar">
               {[
                 { id: 'top', label: 'Top' },
+                { id: 'youtube', label: `YouTube (${ytVideos.length})` },
                 { id: 'tiktok', label: `TikTok (${tiktokVideos.length + tiktokUsers.length})` },
-                { id: 'videos', label: `Videos (${matchedVideos.length + tiktokVideos.length})` },
+                { id: 'videos', label: `Videos (${matchedVideos.length + tiktokVideos.length + ytVideos.length})` },
                 { id: 'users', label: `People (${matchedUsers.length + tiktokUsers.length})` },
-                { id: 'sounds', label: `Sounds (${matchedSounds.length})` },
+                { id: 'sounds', label: `Sounds (${combinedSounds.length})` },
               ].map((tab) => (
                 <button
                   key={tab.id}
@@ -527,10 +552,91 @@ export function SearchScreen({
             {loadingResults ? (
               <div className="py-16 flex flex-col items-center gap-3">
                 <div className="w-7 h-7 rounded-full border-2 border-[#fe2c55] border-t-transparent animate-spin" />
-                <p className="text-xs text-[#A1A1AA]">Searching SL TIKTOK &amp; Original TikTok...</p>
+                <p className="text-xs text-[#A1A1AA]">Searching SL TIKTOK, TikTok &amp; YouTube...</p>
               </div>
             ) : (
               <div className="space-y-6 pb-8">
+                {/* YouTube Videos & Songs (Play, Download, Post Directly or Edit & Upload) */}
+                {(resultTab === 'top' || resultTab === 'youtube' || resultTab === 'videos' || resultTab === 'sounds') &&
+                  ytVideos.length > 0 && (
+                    <section className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-[#FF4E45] flex items-center gap-1.5">
+                          <Youtube className="w-4 h-4" />
+                          <span>YouTube Videos &amp; Songs</span>
+                        </h3>
+                        <span className="text-[11px] text-[#A1A1AA]">
+                          Download · Post · Edit
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {ytVideos.slice(0, resultTab === 'youtube' ? 24 : 6).map((yt) => (
+                          <div
+                            key={yt.videoId}
+                            onClick={() => {
+                              audioRef.current?.pause();
+                              setActiveYouTubeVideo(yt);
+                            }}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                audioRef.current?.pause();
+                                setActiveYouTubeVideo(yt);
+                              }
+                            }}
+                            className="bg-[#121216] hover:bg-[#191920] border border-white/10 rounded-2xl overflow-hidden text-left cursor-pointer group transition-colors flex flex-col"
+                          >
+                            <div className="relative aspect-video bg-black overflow-hidden">
+                              <img
+                                src={yt.thumbnailUrl}
+                                alt={yt.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                              />
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/25" />
+                              <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded-md bg-[#FF0000] text-white text-[10px] font-bold flex items-center gap-1">
+                                  <Youtube className="w-3 h-3" />
+                                  {yt.isShort ? 'Shorts' : 'YouTube'}
+                                </span>
+                              </div>
+                              {yt.durationText && (
+                                <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-bold text-white tabular-nums">
+                                  {yt.durationText}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="p-3 space-y-2 flex-1 flex flex-col justify-between">
+                              <div>
+                                <p className="text-xs font-bold text-white line-clamp-2 leading-snug">
+                                  {yt.title}
+                                </p>
+                                <p className="text-[11px] text-[#A1A1AA] truncate mt-0.5">
+                                  {yt.channelTitle}
+                                  {yt.viewsText ? ` · ${yt.viewsText}` : ''}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1.5 pt-1">
+                                <span className="flex-1 py-1.5 px-2 rounded-lg bg-[#FE2C55] text-white text-[11px] font-bold flex items-center justify-center gap-1">
+                                  <Send className="w-3 h-3" />
+                                  Post
+                                </span>
+                                <span className="flex-1 py-1.5 px-2 rounded-lg bg-[#20D5EC] text-black text-[11px] font-bold flex items-center justify-center gap-1">
+                                  <Scissors className="w-3 h-3" />
+                                  Edit
+                                </span>
+                                <span className="py-1.5 px-2.5 rounded-lg bg-[#262626] text-white text-[11px] font-semibold flex items-center justify-center">
+                                  <Download className="w-3.5 h-3.5" />
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
                 {/* Original TikTok People / Creators */}
                 {(resultTab === 'top' || resultTab === 'tiktok' || resultTab === 'users') &&
                   tiktokUsers.length > 0 && (
@@ -710,9 +816,10 @@ export function SearchScreen({
                                       onRequireAuth('Sign in to message creators');
                                       return;
                                     }
-                                    audioRef.current?.pause();
-                                    onClose();
-                                    onStartChat(u);
+                                      audioRef.current?.pause();
+                                      const activeQ = submittedQuery;
+                                      onClose();
+                                      onStartChat(u, activeQ);
                                   }}
                                   aria-label="Message user"
                                   className="w-8 h-8 rounded-lg bg-[#262626] hover:bg-zinc-700 flex items-center justify-center text-white cursor-pointer"
@@ -728,12 +835,12 @@ export function SearchScreen({
                   </section>
                 )}
 
-                {/* Sounds Matches */}
-                {(resultTab === 'top' || resultTab === 'sounds') && matchedSounds.length > 0 && (
+                {/* Sounds Matches (TikTok Original Sounds + Music Library) */}
+                {(resultTab === 'top' || resultTab === 'sounds') && combinedSounds.length > 0 && (
                   <section className="space-y-3">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-[#A1A1AA]">Sounds</h3>
                     <div className="space-y-2">
-                      {matchedSounds.slice(0, resultTab === 'sounds' ? 10 : 4).map((track) => {
+                      {combinedSounds.slice(0, resultTab === 'sounds' ? 14 : 4).map((track) => {
                         const isPlaying = playingSoundId === track.id;
                         return (
                           <div
@@ -752,14 +859,29 @@ export function SearchScreen({
                                 <p className="text-xs text-[#A1A1AA] truncate">{track.artist}</p>
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleTogglePlaySound(track)}
-                              aria-label={isPlaying ? 'Pause' : 'Play'}
-                              className="w-9 h-9 rounded-full bg-[#fe2c55] text-white flex items-center justify-center shrink-0 cursor-pointer"
-                            >
-                              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-                            </button>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {onUseSound && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    audioRef.current?.pause();
+                                    onClose();
+                                    onUseSound(track);
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold cursor-pointer"
+                                >
+                                  Use
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePlaySound(track)}
+                                aria-label={isPlaying ? 'Pause' : 'Play'}
+                                className="w-9 h-9 rounded-full bg-[#fe2c55] text-white flex items-center justify-center shrink-0 cursor-pointer"
+                              >
+                                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+                              </button>
+                            </div>
                           </div>
                         );
                       })}
@@ -780,8 +902,9 @@ export function SearchScreen({
                           type="button"
                           onClick={() => {
                             audioRef.current?.pause();
+                            const activeQ = submittedQuery;
                             onClose();
-                            onOpenReel(v.id);
+                            onOpenReel(v.id, activeQ);
                           }}
                           className="relative aspect-[9/16] rounded-xl overflow-hidden bg-[#141418] border border-white/10 text-left cursor-pointer group"
                         >
@@ -810,17 +933,31 @@ export function SearchScreen({
 
                 {matchedVideos.length === 0 &&
                   matchedUsers.length === 0 &&
-                  matchedSounds.length === 0 &&
+                  combinedSounds.length === 0 &&
                   tiktokVideos.length === 0 &&
-                  tiktokUsers.length === 0 && (
-                    <div className="py-16 text-center space-y-2">
+                  tiktokUsers.length === 0 &&
+                  ytVideos.length === 0 && (
+                    <div className="py-12 text-center space-y-3">
                       <Search className="w-10 h-10 mx-auto text-[#A1A1AA]" />
                       <p className="text-sm font-bold text-white">No results for &ldquo;{submittedQuery}&rdquo;</p>
                       <p className="text-xs text-[#A1A1AA]">
-                        Try searching another creator name, hashtag, or paste a TikTok video link.
+                        Try searching another song, creator name, hashtag, or paste a TikTok / YouTube link.
                       </p>
                     </div>
                   )}
+
+                {/* Direct Original TikTok Search Bridge (always available for any query) */}
+                <div className="pt-2 flex justify-center">
+                  <a
+                    href={`https://www.tiktok.com/search?q=${encodeURIComponent(submittedQuery)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#141418] hover:bg-[#1E1E24] border border-white/15 text-xs font-semibold text-[#20D5EC] transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Explore &ldquo;{submittedQuery}&rdquo; on Original TikTok</span>
+                  </a>
+                </div>
               </div>
             )}
           </div>
@@ -1012,6 +1149,53 @@ export function SearchScreen({
               </section>
             )}
 
+            {/* 3c. Trending on YouTube (Songs & Videos to Download, Post or Edit) */}
+            {trendingYouTube.length > 0 && (
+              <section className="space-y-3 border-t border-white/10 pt-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-display text-sm font-bold text-white flex items-center gap-1.5">
+                    <Youtube className="w-4 h-4 text-[#FF0000]" />
+                    <span>Trending on YouTube</span>
+                  </h2>
+                  <span className="text-[11px] text-[#20D5EC] font-semibold">Download · Post · Edit</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {trendingYouTube.slice(0, 4).map((yt) => (
+                    <button
+                      key={yt.videoId}
+                      type="button"
+                      onClick={() => {
+                        audioRef.current?.pause();
+                        setActiveYouTubeVideo(yt);
+                      }}
+                      className="bg-[#121216] hover:bg-[#191920] border border-white/10 rounded-xl overflow-hidden text-left cursor-pointer group flex items-center gap-3 p-2"
+                    >
+                      <div className="relative w-28 aspect-video rounded-lg overflow-hidden bg-black shrink-0">
+                        <img
+                          src={yt.thumbnailUrl}
+                          alt={yt.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                        {yt.durationText && (
+                          <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/80 text-[9px] font-bold text-white">
+                            {yt.durationText}
+                          </span>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="text-xs font-bold text-white line-clamp-2 leading-snug">{yt.title}</p>
+                        <p className="text-[10px] text-[#A1A1AA] truncate">{yt.channelTitle}</p>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[#20D5EC]">
+                          <Download className="w-3 h-3" /> Save / Post / Edit
+                        </span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
             {/* 4. 'Popular LIVE' Section at the bottom */}
             <section className="space-y-3 border-t border-white/10 pt-4">
               <div className="flex items-center justify-between">
@@ -1065,6 +1249,33 @@ export function SearchScreen({
           </div>
         )}
       </div>
+
+      {activeYouTubeVideo && (
+        <YouTubeImportModal
+          video={activeYouTubeVideo}
+          currentUser={currentUser}
+          onClose={() => setActiveYouTubeVideo(null)}
+          onPostDirectly={(ytPost) => {
+            const activeQ = submittedQuery;
+            setActiveYouTubeVideo(null);
+            onClose();
+            if (onPostYouTubeVideo) {
+              onPostYouTubeVideo(ytPost, activeQ);
+            } else if (onOpenExternalVideo) {
+              onOpenExternalVideo(ytPost, activeQ);
+            }
+          }}
+          onEditMedia={(preset) => {
+            const activeQ = submittedQuery;
+            setActiveYouTubeVideo(null);
+            onClose();
+            if (onEditYouTubeMedia) {
+              onEditYouTubeMedia(preset, activeQ);
+            }
+          }}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 }

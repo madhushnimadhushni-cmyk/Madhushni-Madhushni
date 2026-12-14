@@ -275,6 +275,7 @@ function isSafeSharedMediaRef(raw: string): boolean {
     val.startsWith('/uploads/') ||
     val.startsWith('/src/assets/') ||
     val.startsWith('reel://') ||
+    val.startsWith('youtube://') ||
     val.startsWith('https://')
   );
 }
@@ -396,6 +397,40 @@ function isPublicHostnameAllowed(rawUrl: string): URL | null {
       (dom) => host === dom || host.endsWith(`.${dom}`)
     );
     return matchesDomain ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const ALLOWED_YOUTUBE_STREAM_DOMAINS = [
+  'googlevideo.com',
+  'youtube.com',
+  'ytimg.com',
+  'ggpht.com',
+  'piped.private.coffee',
+  'pipedapi.kavin.rocks',
+  'kavin.rocks',
+  'cobalt.tools',
+];
+
+function isYouTubeStreamHostAllowed(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || net.isIP(host) !== 0) return null;
+    const extraHost = (() => {
+      try {
+        return process.env.COBALT_API_URL ? new URL(process.env.COBALT_API_URL).hostname.toLowerCase() : '';
+      } catch {
+        return '';
+      }
+    })();
+    const domains = extraHost
+      ? [...ALLOWED_YOUTUBE_STREAM_DOMAINS, extraHost]
+      : ALLOWED_YOUTUBE_STREAM_DOMAINS;
+    const matches = domains.some((dom) => host === dom || host.endsWith(`.${dom}`));
+    return matches ? parsed : null;
   } catch {
     return null;
   }
@@ -1375,11 +1410,16 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  const TIKWM_HEADERS = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  };
+
   // Original TikTok Trending Feed (LK region)
   app.get('/api/tiktok/trending', async (_req, res) => {
     try {
       const resp = await fetch('https://www.tikwm.com/api/feed/list?region=LK&count=16', {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
+        headers: TIKWM_HEADERS,
         signal: AbortSignal.timeout(9000),
       });
       if (!resp.ok) {
@@ -1396,13 +1436,13 @@ async function startServer() {
     }
   });
 
-  // Original TikTok Search (Videos + People / Creators + Pasted URL)
+  // Original TikTok Search (Videos + People / Creators + Pasted URL + Multi-word queries)
   app.get('/api/tiktok/search', async (req, res) => {
     const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!rawQ) {
       try {
         const resp = await fetch('https://www.tikwm.com/api/feed/list?region=LK&count=12', {
-          headers: { 'User-Agent': 'Mozilla/5.0' },
+          headers: TIKWM_HEADERS,
           signal: AbortSignal.timeout(8000),
         });
         const json = resp.ok ? ((await resp.json()) as { data?: TikwmRawVideo[] }) : { data: [] };
@@ -1418,55 +1458,72 @@ async function startServer() {
     }
 
     const directTikTokUrl = isPublicHostnameAllowed(rawQ);
+    let profileHandleFromUrl = '';
     if (directTikTokUrl && directTikTokUrl.hostname.includes('tiktok.com')) {
-      try {
-        const resp = await fetch(
-          `https://www.tikwm.com/api/?url=${encodeURIComponent(directTikTokUrl.toString())}`,
-          { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(9000) }
-        );
-        const json = resp.ok ? ((await resp.json()) as { code?: number; data?: TikwmRawVideo }) : {};
-        const mapped = json.code === 0 && json.data ? mapTikwmVideo(json.data) : null;
-        const users: MappedTikTokUser[] = mapped
-          ? [
-              {
-                uid: `tt_user_${mapped.authorId}`,
-                username: mapped.authorUsername,
-                displayName: mapped.authorDisplayName,
-                avatarUrl: mapped.authorAvatarUrl,
-                bio: 'TikTok Creator',
-                verified: false,
-                followersCount: 0,
-                likesCount: mapped.likesCount,
-                videoCount: 1,
-                tiktokProfileUrl: `https://www.tiktok.com/@${encodeURIComponent(mapped.authorUsername)}`,
-              },
-            ]
-          : [];
-        res.json({ videos: mapped ? [mapped] : [], users, query: rawQ });
-        return;
-      } catch {
-        res.json({ videos: [], users: [], query: rawQ });
-        return;
+      const profileMatch = directTikTokUrl.pathname.match(/^\/@([a-zA-Z0-9_.]+)\/?$/);
+      if (profileMatch?.[1]) {
+        profileHandleFromUrl = profileMatch[1];
+      } else {
+        try {
+          const resp = await fetch(
+            `https://www.tikwm.com/api/?url=${encodeURIComponent(directTikTokUrl.toString())}`,
+            { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(9000) }
+          );
+          const json = resp.ok ? ((await resp.json()) as { code?: number; data?: TikwmRawVideo }) : {};
+          const mapped = json.code === 0 && json.data ? mapTikwmVideo(json.data) : null;
+          const users: MappedTikTokUser[] = mapped
+            ? [
+                {
+                  uid: `tt_user_${mapped.authorId}`,
+                  username: mapped.authorUsername,
+                  displayName: mapped.authorDisplayName,
+                  avatarUrl: mapped.authorAvatarUrl,
+                  bio: 'TikTok Creator',
+                  verified: false,
+                  followersCount: 0,
+                  likesCount: mapped.likesCount,
+                  videoCount: 1,
+                  tiktokProfileUrl: `https://www.tiktok.com/@${encodeURIComponent(mapped.authorUsername)}`,
+                },
+              ]
+            : [];
+          res.json({ videos: mapped ? [mapped] : [], users, query: rawQ });
+          return;
+        } catch {
+          res.json({ videos: [], users: [], query: rawQ });
+          return;
+        }
       }
     }
 
-    const cleanKeyword = rawQ.replace(/^[#@]+/, '').trim();
+    const cleanKeyword = (profileHandleFromUrl || rawQ).replace(/^[#@]+/, '').trim();
     const compactTag = cleanKeyword.replace(/\s+/g, '').toLowerCase();
-    const firstWord = cleanKeyword.split(/\s+/)[0]?.toLowerCase() || compactTag;
+    const stopWords = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'video', 'videos', 'tiktok', 'song', 'songs']);
+    const words = cleanKeyword
+      .toLowerCase()
+      .split(/\s+/)
+      .map((w) => w.replace(/[^a-z0-9_\u0d80-\u0dff]/gi, ''))
+      .filter((w) => w.length >= 2);
+    const meaningfulWords = words.filter((w) => !stopWords.has(w));
+    const challengeCandidates = Array.from(
+      new Set([compactTag, cleanKeyword.toLowerCase(), ...meaningfulWords, ...words].filter(Boolean))
+    ).slice(0, 3);
 
-    const [usersOutcome, challengeOutcome] = await Promise.all([
+    const [usersOutcome, ...challengeOutcomes] = await Promise.all([
       fetch(
         `https://www.tikwm.com/api/user/search?keywords=${encodeURIComponent(cleanKeyword)}&count=12`,
-        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8500) }
+        { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(8500) }
       )
         .then(async (r) => (r.ok ? r.json() : null))
         .catch(() => null),
-      fetch(
-        `https://www.tikwm.com/api/challenge/search?keywords=${encodeURIComponent(compactTag || cleanKeyword)}&count=4`,
-        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8500) }
-      )
-        .then(async (r) => (r.ok ? r.json() : null))
-        .catch(() => null),
+      ...challengeCandidates.map((cand) =>
+        fetch(
+          `https://www.tikwm.com/api/challenge/search?keywords=${encodeURIComponent(cand)}&count=4`,
+          { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(8500) }
+        )
+          .then(async (r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      ),
     ]);
 
     const rawUserList = (usersOutcome as {
@@ -1511,37 +1568,24 @@ async function startServer() {
           })
       : [];
 
-    let challenges =
-      ((challengeOutcome as {
-        data?: { challenge_list?: Array<{ id?: string; cha_name?: string }> };
-      } | null)?.data?.challenge_list || []);
-
-    if (challenges.length === 0 && firstWord && firstWord !== compactTag) {
-      try {
-        const retryRes = await fetch(
-          `https://www.tikwm.com/api/challenge/search?keywords=${encodeURIComponent(firstWord)}&count=3`,
-          { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(7000) }
-        );
-        if (retryRes.ok) {
-          const retryJson = (await retryRes.json()) as {
-            data?: { challenge_list?: Array<{ id?: string; cha_name?: string }> };
-          };
-          challenges = retryJson.data?.challenge_list || [];
-        }
-      } catch {
-        // Ignore fallback error
+    const challengeIds = new Set<string>();
+    for (const outcome of challengeOutcomes) {
+      const list = (outcome as { data?: { challenge_list?: Array<{ id?: string }> } } | null)?.data?.challenge_list || [];
+      for (const ch of list) {
+        const cid = String(ch?.id || '').trim();
+        if (cid) challengeIds.add(cid);
+        if (challengeIds.size >= 4) break;
       }
+      if (challengeIds.size >= 4) break;
     }
 
     const challengePosts = await Promise.all(
-      challenges
-        .map((c) => String(c.id || '').trim())
-        .filter(Boolean)
-        .slice(0, 2)
+      Array.from(challengeIds)
+        .slice(0, 3)
         .map((cid) =>
           fetch(
             `https://www.tikwm.com/api/challenge/posts?challenge_id=${encodeURIComponent(cid)}&count=12`,
-            { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(8500) }
+            { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(8500) }
           )
             .then(async (r) => (r.ok ? r.json() : null))
             .catch(() => null)
@@ -1561,32 +1605,59 @@ async function startServer() {
       }
     }
 
-    // Fallback to matching trending LK feed clips if hashtag search returned zero videos
-    if (videoMap.size === 0) {
-      try {
-        const trRes = await fetch('https://www.tikwm.com/api/feed/list?region=LK&count=20', {
-          headers: { 'User-Agent': 'Mozilla/5.0' },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (trRes.ok) {
-          const trJson = (await trRes.json()) as { data?: TikwmRawVideo[] };
-          const terms = cleanKeyword.toLowerCase().split(/\s+/).filter(Boolean);
-          for (const rawVid of trJson.data || []) {
-            const mapped = mapTikwmVideo(rawVid);
-            if (!mapped) continue;
-            const hay = `${mapped.title} ${mapped.authorUsername} ${mapped.authorDisplayName} ${mapped.musicTitle}`.toLowerCase();
-            if (terms.some((t) => hay.includes(t))) {
-              videoMap.set(mapped.id, mapped);
-            }
+    // Fallback to matching trending LK + US feeds when hashtag matches are sparse
+    if (videoMap.size < 6) {
+      const terms = words.length > 0 ? words : [cleanKeyword.toLowerCase()];
+      const feedUrls = [
+        'https://www.tikwm.com/api/feed/list?region=LK&count=20',
+        'https://www.tikwm.com/api/feed/list?region=US&count=20',
+      ];
+      const feedPayloads = await Promise.all(
+        feedUrls.map((url) =>
+          fetch(url, { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(8000) })
+            .then(async (r) => (r.ok ? (r.json() as Promise<{ data?: TikwmRawVideo[] }>) : null))
+            .catch(() => null)
+        )
+      );
+      for (const trJson of feedPayloads) {
+        for (const rawVid of trJson?.data || []) {
+          const mapped = mapTikwmVideo(rawVid);
+          if (!mapped || videoMap.has(mapped.id)) continue;
+          const hay = `${mapped.title} ${mapped.authorUsername} ${mapped.authorDisplayName} ${mapped.musicTitle}`.toLowerCase();
+          if (terms.some((t) => t && hay.includes(t))) {
+            videoMap.set(mapped.id, mapped);
           }
         }
-      } catch {
-        // Ignore
       }
     }
 
+    const cleanLower = cleanKeyword.toLowerCase();
+    const scoreVideo = (v: MappedTikTokVideo): number => {
+      const title = v.title.toLowerCase();
+      const authorU = v.authorUsername.toLowerCase();
+      const authorD = v.authorDisplayName.toLowerCase();
+      const music = v.musicTitle.toLowerCase();
+      const hay = `${title} ${authorU} ${authorD} ${music}`;
+      let s = 0;
+      if (authorU === cleanLower || authorU.includes(cleanLower)) s += 120;
+      if (authorD.includes(cleanLower)) s += 90;
+      if (title.includes(cleanLower)) s += 100;
+      if (music.includes(cleanLower)) s += 60;
+      for (const w of words) {
+        if (authorU.includes(w) || authorD.includes(w)) s += 45;
+        if (title.includes(w)) s += 30;
+        else if (hay.includes(w)) s += 18;
+      }
+      s += Math.min(25, Math.log10(Math.max(10, v.viewsCount || 10)) * 3);
+      return s;
+    };
+
+    const rankedVideos = Array.from(videoMap.values())
+      .sort((a, b) => scoreVideo(b) - scoreVideo(a))
+      .slice(0, 24);
+
     res.json({
-      videos: Array.from(videoMap.values()).slice(0, 24),
+      videos: rankedVideos,
       users: users.slice(0, 15),
       query: rawQ,
     });
@@ -1653,6 +1724,516 @@ async function startServer() {
     } catch {
       if (!res.headersSent) {
         res.status(502).json({ error: 'TikTok media stream timed out.' });
+      }
+    }
+  });
+
+  // Helper to parse YouTube video ID from URL or raw ID
+  const parseYouTubeIdFromText = (input: string): string | null => {
+    const trimmed = input.trim();
+    if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+    try {
+      const u = new URL(trimmed);
+      const h = u.hostname.toLowerCase();
+      if (h === 'youtu.be') {
+        const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+        return /^[a-zA-Z0-9_-]{11}$/.test(seg) ? seg : null;
+      }
+      if (h.endsWith('youtube.com')) {
+        const vParam = u.searchParams.get('v');
+        if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+        const m = u.pathname.match(/\/(?:shorts|embed|live|v)\/([a-zA-Z0-9_-]{11})/);
+        if (m?.[1]) return m[1];
+      }
+    } catch {
+      // Not a URL
+    }
+    return null;
+  };
+
+  const parseDurationSecLabel = (label: string): number => {
+    const parts = label.split(':').map((p) => Number(p.trim()));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return 0;
+  };
+
+  interface MappedYouTubeVideo {
+    videoId: string;
+    title: string;
+    channelTitle: string;
+    channelAvatarUrl: string;
+    thumbnailUrl: string;
+    durationText: string;
+    durationSec: number;
+    viewsText: string;
+    publishedText: string;
+    watchUrl: string;
+    embedUrl: string;
+    isShort: boolean;
+  }
+
+  // YouTube Search (Videos, Songs, Shorts, Pasted YouTube URLs)
+  app.get('/api/youtube/search', async (req, res) => {
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const query = rawQ || 'Sri Lanka trending songs music videos';
+    const directId = rawQ ? parseYouTubeIdFromText(rawQ) : null;
+
+    if (directId) {
+      const watchUrl = `https://www.youtube.com/watch?v=${directId}`;
+      try {
+        const oembedRes = await fetch(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
+          { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(7000) }
+        );
+        const oe = oembedRes.ok
+          ? ((await oembedRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string })
+          : {};
+        const item: MappedYouTubeVideo = {
+          videoId: directId,
+          title: oe.title || `YouTube Video (${directId})`,
+          channelTitle: oe.author_name || 'YouTube Creator',
+          channelAvatarUrl: '',
+          thumbnailUrl: oe.thumbnail_url || `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`,
+          durationText: '3:00',
+          durationSec: 180,
+          viewsText: '',
+          publishedText: 'YouTube',
+          watchUrl,
+          embedUrl: `https://www.youtube.com/embed/${directId}`,
+          isShort: rawQ.includes('/shorts/'),
+        };
+        res.json({ videos: [item], query: rawQ });
+        return;
+      } catch {
+        res.json({
+          videos: [
+            {
+              videoId: directId,
+              title: `YouTube Video (${directId})`,
+              channelTitle: 'YouTube',
+              channelAvatarUrl: '',
+              thumbnailUrl: `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`,
+              durationText: '',
+              durationSec: 0,
+              viewsText: '',
+              publishedText: '',
+              watchUrl,
+              embedUrl: `https://www.youtube.com/embed/${directId}`,
+              isShort: rawQ.includes('/shorts/'),
+            },
+          ],
+          query: rawQ,
+        });
+        return;
+      }
+    }
+
+    const foundMap = new Map<string, MappedYouTubeVideo>();
+
+    try {
+      const ytRes = await fetch('https://www.youtube.com/youtubei/v1/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...TIKWM_HEADERS },
+        body: JSON.stringify({
+          query,
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: '2.20250101.00.00',
+              hl: 'en',
+              gl: 'LK',
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(9000),
+      });
+
+      if (ytRes.ok) {
+        const ytJson = (await ytRes.json()) as Record<string, unknown>;
+        const walk = (node: unknown) => {
+          if (!node || typeof node !== 'object') return;
+          if (Array.isArray(node)) {
+            for (const item of node) walk(item);
+            return;
+          }
+          const rec = node as Record<string, unknown>;
+          const vr = rec.videoRenderer as Record<string, unknown> | undefined;
+          if (vr && typeof vr.videoId === 'string' && !foundMap.has(vr.videoId)) {
+            const titleRuns = (vr.title as { runs?: Array<{ text?: string }> } | undefined)?.runs;
+            const title = (titleRuns || []).map((r) => r.text || '').join('').trim();
+            const ownerRuns = (vr.ownerText as { runs?: Array<{ text?: string }> } | undefined)?.runs;
+            const channelTitle = ownerRuns?.[0]?.text || 'YouTube';
+            const durationText =
+              ((vr.lengthText as { simpleText?: string } | undefined)?.simpleText || '').trim();
+            const viewsText =
+              ((vr.shortViewCountText as { simpleText?: string } | undefined)?.simpleText ||
+                (vr.viewCountText as { simpleText?: string } | undefined)?.simpleText ||
+                '').trim();
+            const publishedText =
+              ((vr.publishedTimeText as { simpleText?: string } | undefined)?.simpleText || '').trim();
+            const thumbs = (vr.thumbnail as { thumbnails?: Array<{ url?: string }> } | undefined)?.thumbnails || [];
+            const avatarThumbs =
+              ((vr.channelThumbnailSupportedRenderers as {
+                channelThumbnailWithLinkRenderer?: { thumbnail?: { thumbnails?: Array<{ url?: string }> } };
+              } | undefined)?.channelThumbnailWithLinkRenderer?.thumbnail?.thumbnails) ||
+              [];
+            const vidId = vr.videoId;
+            if (title) {
+              foundMap.set(vidId, {
+                videoId: vidId,
+                title: title.slice(0, 200),
+                channelTitle: channelTitle.slice(0, 80),
+                channelAvatarUrl: avatarThumbs[0]?.url || '',
+                thumbnailUrl:
+                  thumbs[thumbs.length - 1]?.url || `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`,
+                durationText,
+                durationSec: parseDurationSecLabel(durationText),
+                viewsText,
+                publishedText,
+                watchUrl: `https://www.youtube.com/watch?v=${vidId}`,
+                embedUrl: `https://www.youtube.com/embed/${vidId}`,
+                isShort: false,
+              });
+            }
+          }
+
+          const sh = rec.shortsLockupViewModel as {
+            onTap?: { innertubeCommand?: { reelWatchEndpoint?: { videoId?: string } } };
+            overlayMetadata?: { primaryText?: { content?: string }; secondaryText?: { content?: string } };
+            thumbnail?: { sources?: Array<{ url?: string }> };
+          } | undefined;
+          const shortId = sh?.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId;
+          if (shortId && !foundMap.has(shortId)) {
+            const sources = sh?.thumbnail?.sources || [];
+            foundMap.set(shortId, {
+              videoId: shortId,
+              title: (sh?.overlayMetadata?.primaryText?.content || 'YouTube Short').slice(0, 200),
+              channelTitle: 'YouTube Shorts',
+              channelAvatarUrl: '',
+              thumbnailUrl:
+                sources[sources.length - 1]?.url || `https://i.ytimg.com/vi/${shortId}/hqdefault.jpg`,
+              durationText: '0:60',
+              durationSec: 60,
+              viewsText: sh?.overlayMetadata?.secondaryText?.content || '',
+              publishedText: 'Short',
+              watchUrl: `https://www.youtube.com/shorts/${shortId}`,
+              embedUrl: `https://www.youtube.com/embed/${shortId}`,
+              isShort: true,
+            });
+          }
+
+          for (const v of Object.values(rec)) walk(v);
+        };
+        walk(ytJson);
+      }
+    } catch {
+      // Fall through to Piped search fallback
+    }
+
+    if (foundMap.size === 0) {
+      try {
+        const pipedRes = await fetch(
+          `https://api.piped.private.coffee/search?q=${encodeURIComponent(query)}&filter=all`,
+          { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(8000) }
+        );
+        if (pipedRes.ok) {
+          const pipedJson = (await pipedRes.json()) as {
+            items?: Array<{
+              url?: string;
+              type?: string;
+              title?: string;
+              thumbnail?: string;
+              uploaderName?: string;
+              uploaderAvatar?: string;
+              duration?: number;
+              views?: number;
+              uploadedDate?: string;
+              isShort?: boolean;
+            }>;
+          };
+          for (const item of pipedJson.items || []) {
+            if (item.type !== 'stream' || !item.url) continue;
+            const m = item.url.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+            const vidId = m?.[1];
+            if (!vidId || foundMap.has(vidId)) continue;
+            const sec = Math.max(0, Number(item.duration || 0));
+            const mins = Math.floor(sec / 60);
+            const rem = sec % 60;
+            foundMap.set(vidId, {
+              videoId: vidId,
+              title: (item.title || 'YouTube Video').slice(0, 200),
+              channelTitle: (item.uploaderName || 'YouTube').slice(0, 80),
+              channelAvatarUrl: item.uploaderAvatar || '',
+              thumbnailUrl: `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg`,
+              durationText: sec > 0 ? `${mins}:${String(rem).padStart(2, '0')}` : '',
+              durationSec: sec,
+              viewsText: item.views ? `${Number(item.views).toLocaleString()} views` : '',
+              publishedText: item.uploadedDate || '',
+              watchUrl: `https://www.youtube.com/watch?v=${vidId}`,
+              embedUrl: `https://www.youtube.com/embed/${vidId}`,
+              isShort: Boolean(item.isShort),
+            });
+          }
+        }
+      } catch {
+        // Return empty cleanly
+      }
+    }
+
+    res.json({
+      videos: Array.from(foundMap.values()).slice(0, 28),
+      query: rawQ,
+    });
+  });
+
+  // Resolve downloadable YouTube Video / Audio streams (Cobalt env -> Piped -> InnerTube)
+  app.get('/api/youtube/resolve', async (req, res) => {
+    const rawInput = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    const mode = req.query.mode === 'audio' ? 'audio' : 'video';
+    const videoId = parseYouTubeIdFromText(rawInput);
+    if (!videoId) {
+      res.status(400).json({ error: 'Valid YouTube video ID or URL is required.' });
+      return;
+    }
+
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    let title = `YouTube Video (${videoId})`;
+    let authorName = 'YouTube';
+    let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    let durationSec = 0;
+    let videoUrl = '';
+    let audioUrl = '';
+    let resolvedVia = '';
+
+    try {
+      const oembedRes = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
+        { headers: TIKWM_HEADERS, signal: AbortSignal.timeout(5000) }
+      );
+      if (oembedRes.ok) {
+        const oe = (await oembedRes.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (oe.title) title = oe.title;
+        if (oe.author_name) authorName = oe.author_name;
+        if (oe.thumbnail_url) thumbnailUrl = oe.thumbnail_url;
+      }
+    } catch {
+      // Optional metadata
+    }
+
+    // 1. Optional Owner-Configured Cobalt Instance (self-hosted Railway/Docker Cobalt)
+    const cobaltBase = (process.env.COBALT_API_URL || '').trim().replace(/\/+$/, '');
+    if (cobaltBase) {
+      try {
+        const cHeaders: Record<string, string> = {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        };
+        if (process.env.COBALT_API_KEY) {
+          cHeaders.Authorization = `Api-Key ${process.env.COBALT_API_KEY.trim()}`;
+        }
+        const cRes = await fetch(`${cobaltBase}/`, {
+          method: 'POST',
+          headers: cHeaders,
+          body: JSON.stringify({
+            url: watchUrl,
+            downloadMode: mode === 'audio' ? 'audio' : 'auto',
+            audioFormat: 'mp3',
+            videoQuality: '720',
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (cRes.ok) {
+          const cJson = (await cRes.json()) as { status?: string; url?: string };
+          if (cJson.url && isYouTubeStreamHostAllowed(cJson.url)) {
+            if (mode === 'audio') audioUrl = cJson.url;
+            else videoUrl = cJson.url;
+            resolvedVia = 'cobalt';
+          }
+        }
+      } catch {
+        // Continue to Piped/InnerTube fallback
+      }
+    }
+
+    // 2. Try Piped stream endpoints (parallel with fast timeout)
+    if (!videoUrl && !audioUrl) {
+      const pipedHosts = ['https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks'];
+      const pipedResults = await Promise.all(
+        pipedHosts.map(async (host) => {
+          try {
+            const pRes = await fetch(`${host}/streams/${encodeURIComponent(videoId)}`, {
+              headers: TIKWM_HEADERS,
+              signal: AbortSignal.timeout(3500),
+            });
+            if (!pRes.ok) return null;
+            return (await pRes.json()) as {
+              title?: string;
+              uploader?: string;
+              thumbnailUrl?: string;
+              duration?: number;
+              videoStreams?: Array<{ url?: string; videoOnly?: boolean; mimeType?: string; quality?: string }>;
+              audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+      for (const pJson of pipedResults) {
+        if (!pJson) continue;
+        if (pJson.title) title = pJson.title;
+        if (pJson.uploader) authorName = pJson.uploader;
+        if (pJson.duration) durationSec = Number(pJson.duration || 0);
+        const muxed = (pJson.videoStreams || []).find(
+          (s) => !s.videoOnly && s.url && (s.mimeType || '').includes('mp4')
+        );
+        const audio = (pJson.audioStreams || [])
+          .filter((s) => s.url)
+          .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))[0];
+        if (muxed?.url) videoUrl = muxed.url;
+        if (audio?.url) audioUrl = audio.url;
+        if (videoUrl || audioUrl) {
+          resolvedVia = 'piped';
+          break;
+        }
+      }
+    }
+
+    // 3. Try YouTube InnerTube player client directly
+    if (!videoUrl && !audioUrl) {
+      try {
+        const innRes = await fetch('https://www.youtube.com/youtubei/v1/player', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent':
+              'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+          },
+          body: JSON.stringify({
+            videoId,
+            context: {
+              client: {
+                clientName: 'ANDROID_VR',
+                clientVersion: '1.56.21',
+                androidSdkVersion: 32,
+                hl: 'en',
+                gl: 'US',
+              },
+            },
+          }),
+          signal: AbortSignal.timeout(3500),
+        });
+        if (innRes.ok) {
+          const innJson = (await innRes.json()) as {
+            videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
+            streamingData?: {
+              formats?: Array<{ url?: string; mimeType?: string }>;
+              adaptiveFormats?: Array<{ url?: string; mimeType?: string }>;
+            };
+          };
+          if (innJson.videoDetails?.title) title = innJson.videoDetails.title;
+          if (innJson.videoDetails?.author) authorName = innJson.videoDetails.author;
+          if (innJson.videoDetails?.lengthSeconds) {
+            durationSec = Number(innJson.videoDetails.lengthSeconds || 0);
+          }
+          const muxed = (innJson.streamingData?.formats || []).find(
+            (f) => f.url && (f.mimeType || '').includes('video/mp4')
+          );
+          const aud = (innJson.streamingData?.adaptiveFormats || []).find(
+            (f) => f.url && (f.mimeType || '').includes('audio/')
+          );
+          if (muxed?.url) videoUrl = muxed.url;
+          if (aud?.url) audioUrl = aud.url;
+          if (videoUrl || audioUrl) resolvedVia = 'innertube';
+        }
+      } catch {
+        // Fallback response below
+      }
+    }
+
+    res.json({
+      videoId,
+      title,
+      authorName,
+      thumbnailUrl,
+      durationSec,
+      watchUrl,
+      embedUrl: `https://www.youtube.com/embed/${videoId}`,
+      videoUrl,
+      audioUrl,
+      resolvedVia,
+      fallbackRequired: !videoUrl && !audioUrl,
+    });
+  });
+
+  // SSRF-Protected Stream & Download Proxy for Resolved YouTube Video / Audio
+  app.get('/api/youtube/stream', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const parsedUrl = isYouTubeStreamHostAllowed(rawUrl);
+    if (!parsedUrl) {
+      res.status(400).json({ error: 'Invalid or disallowed YouTube media URL.' });
+      return;
+    }
+
+    const wantDownload = req.query.download === '1' || req.query.download === 'true';
+    const rawName = typeof req.query.filename === 'string' ? req.query.filename : 'youtube_clip.mp4';
+    const safeFilename =
+      rawName.replace(/[^a-zA-Z0-9._\-]/g, '_').slice(0, 96) || 'youtube_clip.mp4';
+
+    try {
+      const upstreamHeaders: Record<string, string> = {
+        'User-Agent': TIKWM_HEADERS['User-Agent'],
+        Referer: 'https://www.youtube.com/',
+      };
+      if (typeof req.headers.range === 'string' && req.headers.range.startsWith('bytes=')) {
+        upstreamHeaders.Range = req.headers.range;
+      }
+
+      const upstream = await fetch(parsedUrl.toString(), {
+        headers: upstreamHeaders,
+        signal: AbortSignal.timeout(30000),
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(502).json({ error: 'Unable to stream YouTube media right now.' });
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'video/mp4';
+      const contentLength = upstream.headers.get('content-length');
+      const contentRange = upstream.headers.get('content-range');
+      const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
+
+      res.status(upstream.status);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', acceptRanges);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (wantDownload) {
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      }
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'YouTube media stream timed out.' });
       }
     }
   });

@@ -4,17 +4,24 @@ import {
   BadgeCheck,
   BarChart3,
   Building2,
+  CalendarCheck,
   CheckCircle2,
   Clock,
   Coins,
+  Copy,
   Crown,
   DollarSign,
   Eye,
+  Flame,
   Gem,
+  Gift,
+  HeartHandshake,
   Layers,
   Rocket,
   Send,
   ShieldCheck,
+  Sparkles,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -51,10 +58,27 @@ import {
 } from '../services/subscriptionService';
 import { validatePayoutDetails } from '../utils/monetizationHelpers';
 import { startPayHereCheckout } from '../services/payhereService';
+import {
+  canClaimDailyCheckIn,
+  claimDailyCheckIn,
+  claimMissionReward,
+  CREATOR_MISSIONS,
+  CreatorRewardsProgress,
+  DAILY_STREAK_REWARDS,
+  FEEL_GOOD_AFFIRMATIONS,
+  getNextCheckInReward,
+  loadCreatorRewardsProgress,
+  redeemReferralInviteCode,
+  REWARDS_PROGRESS_UPDATED_EVENT,
+} from '../services/creatorRewardsService';
+import { useBackHandler } from '../utils/backNavigation';
 import { CreatorSubscription, OwnerSettingsMain, UserProfile, VideoPost } from '../types';
+
+export type CreatorStudioTab = 'rewards' | 'earn' | 'ads' | 'promote' | 'payouts';
 
 interface CreatorStudioModalProps {
   currentUser: UserProfile;
+  initialTab?: CreatorStudioTab;
   onClose: () => void;
   onNotify: (msg: string) => void;
 }
@@ -67,8 +91,13 @@ const BOOST_TIERS = [
 
 const VERIFIED_BADGE_PRICE_LKR = 1200;
 
-export function CreatorStudioModal({ currentUser, onClose, onNotify }: CreatorStudioModalProps) {
-  const [activeTab, setActiveTab] = useState<'rewards' | 'ads' | 'promote' | 'payouts'>('rewards');
+export function CreatorStudioModal({
+  currentUser,
+  initialTab = 'rewards',
+  onClose,
+  onNotify,
+}: CreatorStudioModalProps) {
+  const [activeTab, setActiveTab] = useState<CreatorStudioTab>(initialTab);
   const [rates, setRates] = useState<MonetizationRates>(DEFAULT_RATES);
   const [ownerSettings, setOwnerSettings] = useState<OwnerSettingsMain>(
     DEFAULT_OWNER_SETTINGS_MAIN
@@ -82,6 +111,17 @@ export function CreatorStudioModal({ currentUser, onClose, onNotify }: CreatorSt
   const [rewardsEnrolled, setRewardsEnrolled] = useState(() =>
     getCreatorRewardsEnrolled(currentUser.uid)
   );
+  const [rewardsProgress, setRewardsProgress] = useState<CreatorRewardsProgress>(() =>
+    loadCreatorRewardsProgress(currentUser.uid)
+  );
+  const [referralInput, setReferralInput] = useState('');
+
+  useBackHandler(activeTab !== 'rewards', () => setActiveTab('rewards'), 54);
+  useBackHandler(true, onClose, 52);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   const [selectedBoostVideoId, setSelectedBoostVideoId] = useState('');
   const [selectedBoostTierId, setSelectedBoostTierId] = useState(BOOST_TIERS[0].id);
@@ -100,8 +140,11 @@ export function CreatorStudioModal({ currentUser, onClose, onNotify }: CreatorSt
   useEffect(() => {
     setLoadingStats(true);
     const syncSubs = () => setSubscribers(getCreatorActiveSubscribers(currentUser.uid));
+    const syncRewards = () => setRewardsProgress(loadCreatorRewardsProgress(currentUser.uid));
     syncSubs();
+    syncRewards();
     window.addEventListener(SUBSCRIPTIONS_UPDATED_EVENT, syncSubs);
+    window.addEventListener(REWARDS_PROGRESS_UPDATED_EVENT, syncRewards);
     const unsubVideos = observeMyVideos(currentUser.uid, (items) => {
       setMyVideos(items);
       setLoadingStats(false);
@@ -114,6 +157,7 @@ export function CreatorStudioModal({ currentUser, onClose, onNotify }: CreatorSt
     const unsubPayouts = subscribeMyPayoutHistory(currentUser.uid, setPayoutHistory);
     return () => {
       window.removeEventListener(SUBSCRIPTIONS_UPDATED_EVENT, syncSubs);
+      window.removeEventListener(REWARDS_PROGRESS_UPDATED_EVENT, syncRewards);
       unsubVideos();
       unsubRates();
       unsubOwner();
@@ -353,18 +397,19 @@ export function CreatorStudioModal({ currentUser, onClose, onNotify }: CreatorSt
           </button>
         </div>
 
-        <div className="grid grid-cols-4 gap-1 p-1 bg-black rounded-xl border border-white/10 shrink-0">
+        <div className="grid grid-cols-5 gap-1 p-1 bg-black rounded-xl border border-white/10 shrink-0">
           {[
             { id: 'rewards', label: 'Rewards' },
+            { id: 'earn', label: 'Earn+' },
             { id: 'ads', label: 'Ads' },
-            { id: 'promote', label: 'Boost & Verify' },
+            { id: 'promote', label: 'Boost' },
             { id: 'payouts', label: 'Payouts' },
           ].map((tab) => (
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id as typeof activeTab)}
-              className={`min-h-[38px] px-2 text-[11px] sm:text-xs font-semibold rounded-lg transition-colors cursor-pointer truncate ${
+              onClick={() => setActiveTab(tab.id as CreatorStudioTab)}
+              className={`min-h-[38px] px-1.5 text-[11px] sm:text-xs font-semibold rounded-lg transition-colors cursor-pointer truncate ${
                 activeTab === tab.id ? 'bg-[#FE2C55] text-white' : 'text-[#A1A1AA] hover:text-white'
               }`}
             >
@@ -511,6 +556,243 @@ export function CreatorStudioModal({ currentUser, onClose, onNotify }: CreatorSt
               </div>
             </div>
           )}
+
+          {activeTab === 'earn' && (() => {
+            const checkInAvailable = canClaimDailyCheckIn(rewardsProgress);
+            const nextReward = getNextCheckInReward(rewardsProgress);
+            const dayIdx = new Date().getDate() % FEEL_GOOD_AFFIRMATIONS.length;
+            const affirmation = FEEL_GOOD_AFFIRMATIONS[dayIdx] || FEEL_GOOD_AFFIRMATIONS[0];
+            const inviteUrl = `${window.location.origin}/?ref=${encodeURIComponent(rewardsProgress.referralCode)}`;
+
+            return (
+              <div className="space-y-4">
+                {/* Daily Positive Creator Vibe Card */}
+                <div className="bg-gradient-to-br from-[#FE2C55]/20 via-[#18181D] to-[#20D5EC]/15 border border-white/15 rounded-2xl p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#20D5EC]">
+                      <Sparkles className="w-4 h-4" />
+                      <span>Daily Creator Inspiration</span>
+                    </span>
+                    <span className="text-[11px] font-semibold text-amber-300 tabular-nums">
+                      Bonus Earned: {rewardsProgress.checkIn.totalCoinsEarned} Coins · {rewardsProgress.checkIn.totalDiamondsEarned} 💎
+                    </span>
+                  </div>
+                  <p className="text-sm font-semibold text-white leading-snug">{affirmation.en}</p>
+                  <p className="text-xs text-white/80 leading-relaxed">{affirmation.si}</p>
+                </div>
+
+                {/* 7-Day Daily Check-In Streak */}
+                <div className="bg-black border border-white/10 rounded-2xl p-4 space-y-3.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <CalendarCheck className="w-5 h-5 text-amber-400 shrink-0" />
+                      <div>
+                        <p className="text-sm font-bold text-white">7-Day Daily Check-In Bonus</p>
+                        <p className="text-[11px] text-[#A1A1AA]">
+                          Current Streak: {rewardsProgress.checkIn.streakDays} / 7 days · Claim free Coins &amp; Diamonds daily
+                        </p>
+                      </div>
+                    </div>
+                    <Flame className="w-5 h-5 text-[#FE2C55] shrink-0" />
+                  </div>
+
+                  <div className="grid grid-cols-7 gap-1.5">
+                    {DAILY_STREAK_REWARDS.map((slot) => {
+                      const claimedSlot = rewardsProgress.checkIn.streakDays >= slot.day;
+                      const isTodayTarget = checkInAvailable && nextReward.nextDay === slot.day;
+                      return (
+                        <div
+                          key={slot.day}
+                          className={`rounded-xl p-1.5 text-center border transition-colors ${
+                            claimedSlot
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : isTodayTarget
+                              ? 'bg-[#FE2C55]/20 border-[#FE2C55] text-white'
+                              : 'bg-[#141418] border-white/10 text-[#A1A1AA]'
+                          }`}
+                        >
+                          <p className="text-[10px] font-bold">D{slot.day}</p>
+                          <p className="text-[10px] font-extrabold text-amber-300 mt-0.5">+{slot.coins}</p>
+                          <p className="text-[9px] text-[#20D5EC]">+{slot.diamonds}💎</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!checkInAvailable}
+                    onClick={() => {
+                      const res = claimDailyCheckIn(currentUser.uid);
+                      if (!res.ok) {
+                        onNotify('Today’s check-in bonus is already claimed! Come back tomorrow.');
+                        return;
+                      }
+                      setRewardsProgress(res.progress);
+                      onNotify(`Day ${res.day} Bonus Claimed! +${res.coins} Coins & +${res.diamonds} Diamonds`);
+                    }}
+                    className={`w-full min-h-[42px] rounded-xl text-xs font-extrabold flex items-center justify-center gap-2 transition-opacity cursor-pointer ${
+                      checkInAvailable
+                        ? 'bg-gradient-to-r from-[#FE2C55] to-amber-500 text-white hover:opacity-95'
+                        : 'bg-[#1C1C21] text-emerald-400 border border-emerald-500/30 cursor-default'
+                    }`}
+                  >
+                    <Gift className="w-4 h-4" />
+                    <span>
+                      {checkInAvailable
+                        ? `Claim Day ${nextReward.nextDay} Bonus (+${nextReward.coins} Coins & +${nextReward.diamonds} Diamonds)`
+                        : `Day ${rewardsProgress.checkIn.streakDays || 1} Claimed Today ✓`}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Creator Earning Missions */}
+                <div className="bg-black border border-white/10 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-bold text-white flex items-center gap-2">
+                      <HeartHandshake className="w-4 h-4 text-[#20D5EC]" />
+                      <span>Creator Earning Missions</span>
+                    </span>
+                    <span className="text-[11px] text-[#A1A1AA]">
+                      {rewardsProgress.claimedMissions.length}/{CREATOR_MISSIONS.length} completed
+                    </span>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {CREATOR_MISSIONS.map((m) => {
+                      const count = Number(rewardsProgress.missionCounts[m.id] || 0);
+                      const claimed = rewardsProgress.claimedMissions.includes(m.id);
+                      const ready = count >= m.target && !claimed;
+                      const pct = Math.min(100, Math.round((count / m.target) * 100));
+                      return (
+                        <div
+                          key={m.id}
+                          className="bg-[#141418] border border-white/10 rounded-xl p-3 space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-white">{m.titleEn} · {m.titleSi}</p>
+                              <p className="text-[11px] text-[#A1A1AA]">{m.descEn}</p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!ready}
+                              onClick={() => {
+                                const res = claimMissionReward(currentUser.uid, m.id);
+                                if (!res.ok) {
+                                  onNotify(res.error || 'Complete the activity first.');
+                                  return;
+                                }
+                                setRewardsProgress(res.progress);
+                                onNotify(`Mission Reward Claimed! +${res.coins} Coins & +${res.diamonds} Diamonds`);
+                              }}
+                              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer ${
+                                claimed
+                                  ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 cursor-default'
+                                  : ready
+                                  ? 'bg-[#FE2C55] hover:bg-[#E51937] text-white'
+                                  : 'bg-black text-[#A1A1AA] border border-white/10'
+                              }`}
+                            >
+                              {claimed
+                                ? 'Claimed ✓'
+                                : ready
+                                ? `Claim +${m.rewardCoins}c / +${m.rewardDiamonds}💎`
+                                : `${Math.min(count, m.target)}/${m.target}`}
+                            </button>
+                          </div>
+                          <div className="w-full h-1.5 bg-black rounded-full overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                claimed ? 'bg-emerald-400' : ready ? 'bg-[#FE2C55]' : 'bg-[#20D5EC]'
+                              }`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Invite Friends & Earn Referral Bonus */}
+                <div className="bg-black border border-[#20D5EC]/30 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Users className="w-4 h-4 text-[#20D5EC]" />
+                      <div>
+                        <p className="text-sm font-bold text-white">Invite Friends &amp; Earn</p>
+                        <p className="text-[11px] text-[#A1A1AA]">
+                          Share your code — friends earn +40 Coins &amp; +15 Diamonds instantly
+                        </p>
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#141418] border border-white/15 text-xs font-extrabold text-[#20D5EC] tracking-wider">
+                      {rewardsProgress.referralCode}
+                    </span>
+                  </div>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(rewardsProgress.referralCode).catch(() => {});
+                        onNotify(`Copied referral code ${rewardsProgress.referralCode}`);
+                      }}
+                      className="flex-1 min-h-[38px] bg-[#1C1C21] hover:bg-white/15 border border-white/15 text-white text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Code</span>
+                    </button>
+                    <a
+                      href={`https://wa.me/?text=${encodeURIComponent(`Join me on SL TIKTOK! Use my invite code ${rewardsProgress.referralCode} to get free Coins & Diamonds: ${inviteUrl}`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => onNotify('Opening WhatsApp invite...')}
+                      className="flex-1 min-h-[38px] bg-[#25D366] hover:opacity-90 text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5"
+                    >
+                      <span>Invite on WhatsApp</span>
+                    </a>
+                  </div>
+
+                  {!rewardsProgress.redeemedReferralCode ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const res = redeemReferralInviteCode(currentUser.uid, referralInput);
+                        if (!res.ok) {
+                          onNotify(res.error || 'Invalid referral code.');
+                          return;
+                        }
+                        setRewardsProgress(res.progress);
+                        setReferralInput('');
+                        onNotify('Referral Welcome Bonus! +40 Coins & +15 Diamonds added!');
+                      }}
+                      className="flex gap-2 pt-1"
+                    >
+                      <input
+                        type="text"
+                        value={referralInput}
+                        onChange={(e) => setReferralInput(e.target.value.toUpperCase())}
+                        placeholder="Enter friend's code (e.g. SL8812AB)"
+                        className="flex-1 min-h-[38px] bg-[#141418] border border-white/10 rounded-xl px-3 text-xs text-white placeholder:text-[#A1A1AA] focus:outline-none focus:border-[#20D5EC]"
+                      />
+                      <button
+                        type="submit"
+                        className="px-4 min-h-[38px] bg-[#20D5EC] hover:opacity-90 text-black text-xs font-extrabold rounded-xl cursor-pointer shrink-0"
+                      >
+                        Redeem
+                      </button>
+                    </form>
+                  ) : (
+                    <p className="text-[11px] text-emerald-400 font-semibold">
+                      ✓ Redeemed invite code {rewardsProgress.redeemedReferralCode} (+40 Coins / +15 💎)
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {activeTab === 'ads' && (
             <div className="space-y-4">

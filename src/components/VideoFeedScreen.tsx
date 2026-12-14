@@ -94,6 +94,9 @@ import { UploadProgressCircle } from './UploadProgressCircle';
 import { resolveIdbUrl, resolveMediaFallback } from '../services/indexedDbService';
 import { useResolvedMediaUrl } from '../hooks/useResolvedMediaUrl';
 import { useBackHandler } from '../utils/backNavigation';
+import { recordMissionActivity } from '../services/creatorRewardsService';
+import { isBackendProxyLikelyAvailable } from '../services/tiktokSearchService';
+import { buildYouTubeEmbedUrl, resolveYouTubeStreams } from '../services/youtubeSearchService';
 
 interface VideoFeedScreenProps {
   currentUser: UserProfile | null;
@@ -355,6 +358,9 @@ export function VideoFeedScreen({
     if (!viewedRef.current.has(activeVideo.id)) {
       viewedRef.current.add(activeVideo.id);
       incrementViewCount(activeVideo.id);
+      if (currentUser?.uid) {
+        recordMissionActivity(currentUser.uid, 'watch_videos', 1);
+      }
     }
     if (currentUser && reactions[activeVideo.id] === undefined) {
       getUserReaction(activeVideo.id, currentUser.uid).then((r) => {
@@ -399,6 +405,9 @@ export function VideoFeedScreen({
       return;
     }
     const result = await toggleReaction(post.id, currentUser.uid, type, post);
+    if (type === 'LIKE' && result.likesDelta > 0) {
+      recordMissionActivity(currentUser.uid, 'like_creators', 1);
+    }
     setReactions((prev) => ({ ...prev, [post.id]: result.reaction }));
     setVideos((prev) =>
       prev.map((v) =>
@@ -542,6 +551,7 @@ export function VideoFeedScreen({
       // Share log saved locally
     }
     onNotify(`Sent video to @${friend.username}!`);
+    recordMissionActivity(currentUser.uid, 'share_video', 1);
   };
 
   const handleJumpToVideo = (videoId: string) => {
@@ -765,6 +775,16 @@ export function VideoFeedScreen({
                     setGiftVideoPost(post);
                   }}
                   onSearchTag={onSearchSubmit}
+                  onUseSound={() =>
+                    onUseSound({
+                      id: post.soundTitle || post.id,
+                      title: post.soundTitle || `Original sound - @${post.creatorUsername}`,
+                      artist: `@${post.creatorUsername}`,
+                      coverUrl: post.soundCoverUrl || post.creatorAvatarUrl || STARTER_VISUALS.avatar,
+                      previewUrl: post.soundUrl || '',
+                      durationMs: post.durationMs || 15000,
+                    })
+                  }
                   onTryTemplate={() => {
                     if (!currentUser) {
                       onRequireAuth('Sign in to create videos with templates');
@@ -893,12 +913,14 @@ export function VideoFeedScreen({
                 <ChevronDown className="w-4 h-4 text-[#A1A1AA] -rotate-90" />
               </button>
 
-              {shareSheetPost.videoUrl && !shareSheetPost.videoUrl.startsWith('reel://') && (
+              {shareSheetPost.videoUrl &&
+                !shareSheetPost.videoUrl.startsWith('reel://') &&
+                !shareSheetPost.videoUrl.startsWith('youtube://') && (
                 <a
                   href={
-                    shareSheetPost.videoUrl.startsWith('https://')
+                    shareSheetPost.videoUrl.startsWith('https://') && isBackendProxyLikelyAvailable()
                       ? `/api/tiktok/stream?url=${encodeURIComponent(shareSheetPost.videoUrl)}&download=1&filename=${encodeURIComponent(`sltiktok_${shareSheetPost.creatorUsername}_${shareSheetPost.id}.mp4`)}`
-                      : shareSheetPost.videoUrl.startsWith('/api/tiktok/stream')
+                      : shareSheetPost.videoUrl.startsWith('/api/tiktok/stream') && isBackendProxyLikelyAvailable()
                       ? `${shareSheetPost.videoUrl}${shareSheetPost.videoUrl.includes('?') ? '&' : '?'}download=1&filename=${encodeURIComponent(`sltiktok_${shareSheetPost.creatorUsername}_${shareSheetPost.id}.mp4`)}`
                       : shareSheetPost.videoUrl
                   }
@@ -922,12 +944,44 @@ export function VideoFeedScreen({
                 </a>
               )}
 
+              {/* Use Original Sound / Duet Shortcut */}
+              <button
+                type="button"
+                onClick={() => {
+                  setShareSheetPost(null);
+                  onUseSound({
+                    id: shareSheetPost.soundTitle || shareSheetPost.id,
+                    title: shareSheetPost.soundTitle || `Original sound - @${shareSheetPost.creatorUsername}`,
+                    artist: `@${shareSheetPost.creatorUsername}`,
+                    coverUrl:
+                      shareSheetPost.soundCoverUrl ||
+                      shareSheetPost.creatorAvatarUrl ||
+                      STARTER_VISUALS.avatar,
+                    previewUrl: shareSheetPost.soundUrl || '',
+                    durationMs: shareSheetPost.durationMs || 15000,
+                  });
+                }}
+                className="w-full bg-[#24242B] hover:bg-[#2E2E37] border border-white/10 rounded-2xl p-3.5 flex items-center justify-between cursor-pointer transition-colors"
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-full bg-[#FE2C55] text-white flex items-center justify-center shrink-0">
+                    <Music className="w-5 h-5" />
+                  </div>
+                  <div className="text-left">
+                    <p className="text-sm font-bold text-white">Duet / Use this Sound</p>
+                    <p className="text-[11px] text-[#A1A1AA]">Record a video using this audio track</p>
+                  </div>
+                </div>
+                <ChevronDown className="w-4 h-4 text-[#A1A1AA] -rotate-90" />
+              </button>
+
               {/* Share Options Row: Copy Link + External Apps */}
               <div className="grid grid-cols-5 gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => {
                     navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                    if (currentUser?.uid) recordMissionActivity(currentUser.uid, 'share_video', 1);
                     onNotify(t.linkCopied);
                     setShareSheetPost(null);
                   }}
@@ -942,6 +996,7 @@ export function VideoFeedScreen({
                 <button
                   type="button"
                   onClick={async () => {
+                    if (currentUser?.uid) recordMissionActivity(currentUser.uid, 'share_video', 1);
                     if (navigator.share) {
                       try {
                         await navigator.share({
@@ -971,7 +1026,10 @@ export function VideoFeedScreen({
                   href={`https://wa.me/?text=${encodeURIComponent(`${shareSheetPost.caption || 'Check this video on SL TIKTOK'} ${shareUrl}`)}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() => onNotify('Opening WhatsApp share...')}
+                  onClick={() => {
+                    if (currentUser?.uid) recordMissionActivity(currentUser.uid, 'share_video', 1);
+                    onNotify('Opening WhatsApp share...');
+                  }}
                   className="flex flex-col items-center gap-1.5 group"
                 >
                   <span className="w-12 h-12 rounded-full bg-[#25D366] group-hover:opacity-90 flex items-center justify-center text-white font-bold text-sm">
@@ -1154,11 +1212,19 @@ interface ReelCardProps {
   onReport: () => void;
   onGift: () => void;
   onSearchTag: (tag: string) => void;
+  onUseSound: () => void;
   onTryTemplate: () => void;
   onRequireAuth: (reason?: string) => void;
   onNotify: (msg: string) => void;
   onSkipNext: () => void;
   t: Record<string, string>;
+}
+
+function formatScrubClock(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 function ReelCard({
@@ -1189,6 +1255,7 @@ function ReelCard({
   onReport,
   onGift,
   onSearchTag,
+  onUseSound,
   onTryTemplate,
   onRequireAuth,
   onNotify,
@@ -1198,17 +1265,24 @@ function ReelCard({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const hasSlides = Boolean(post.slideUrls && post.slideUrls.length > 0);
-  const isKineticReel = !hasSlides && (post.videoUrl.startsWith('reel://') || !post.videoUrl);
-  const resolvedVideoUrl = useResolvedMediaUrl(isKineticReel ? '' : post.videoUrl);
+  const isYouTubeReel = !hasSlides && post.videoUrl.startsWith('youtube://');
+  const youtubeId = isYouTubeReel ? post.videoUrl.slice(10) : '';
+  const isKineticReel = !hasSlides && !isYouTubeReel && (post.videoUrl.startsWith('reel://') || !post.videoUrl);
+  const resolvedVideoUrl = useResolvedMediaUrl(isKineticReel || isYouTubeReel ? '' : post.videoUrl);
   const [fallbackVideoUrl, setFallbackVideoUrl] = useState<string>('');
   const effectiveVideoUrl = fallbackVideoUrl || resolvedVideoUrl;
   const resolvedThumbUrl = useResolvedMediaUrl(post.thumbnailUrl || STARTER_VISUALS.colombo);
   const resolvedSoundUrl = useResolvedMediaUrl(post.soundUrl);
   const resolvedCreatorAvatarUrl = useResolvedMediaUrl(post.creatorAvatarUrl || STARTER_VISUALS.avatar);
   const [imgFailed, setImgFailed] = useState(false);
+  const [videoTimeSec, setVideoTimeSec] = useState(0);
+  const [videoDurationSec, setVideoDurationSec] = useState(0);
+  const [scrubbing, setScrubbing] = useState(false);
 
   useEffect(() => {
     setFallbackVideoUrl('');
+    setVideoTimeSec(0);
+    setVideoDurationSec(0);
   }, [post.id, post.videoUrl]);
 
   const [longPressMenuOpen, setLongPressMenuOpen] = useState(false);
@@ -1345,6 +1419,26 @@ function ReelCard({
 
   const handleRealDownload = async () => {
     setLongPressMenuOpen(false);
+    if (isYouTubeReel && youtubeId) {
+      onNotify('Resolving YouTube download link...');
+      const resolved = await resolveYouTubeStreams(youtubeId, 'video').catch(() => null);
+      if (resolved?.videoUrl) {
+        const fname = `youtube_${youtubeId}.mp4`;
+        const dlUrl = `/api/youtube/stream?url=${encodeURIComponent(resolved.videoUrl)}&download=1&filename=${encodeURIComponent(fname)}`;
+        const a = document.createElement('a');
+        a.href = dlUrl;
+        a.download = fname;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        onNotify('Downloading YouTube MP4...');
+      } else {
+        onNotify('Search this video in Search → YouTube to save MP4 or Audio.');
+      }
+      return;
+    }
     const rawUrl =
       !isKineticReel && !hasSlides && post.videoUrl
         ? post.videoUrl
@@ -1455,6 +1549,29 @@ function ReelCard({
             paused={paused}
             overlayQuote={templateObj?.effect === 'quote-reel' ? post.caption : undefined}
           />
+        ) : isYouTubeReel && youtubeId ? (
+          <div className="w-full h-full flex items-center justify-center bg-black">
+            {isActive ? (
+              <iframe
+                src={buildYouTubeEmbedUrl(youtubeId, {
+                  autoplay: !paused,
+                  muted,
+                  loop: !autoScrollOn,
+                })}
+                title={post.caption || 'YouTube Video'}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+                className="w-full aspect-video max-h-[75vh] border-0"
+              />
+            ) : (
+              <img
+                src={resolvedThumbUrl || `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`}
+                alt={post.caption || post.creatorUsername}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            )}
+          </div>
         ) : isKineticReel ? (
           !imgFailed ? (
             <img
@@ -1480,9 +1597,27 @@ function ReelCard({
             loop={!autoScrollOn}
             onError={() => {
               if (!fallbackVideoUrl && post.videoUrl) {
+                if (post.videoUrl.includes('/api/tiktok/stream?url=')) {
+                  try {
+                    const parsed = new URL(post.videoUrl, window.location.origin);
+                    const directUrl = parsed.searchParams.get('url');
+                    if (directUrl && directUrl.startsWith('http')) {
+                      setFallbackVideoUrl(directUrl);
+                      return;
+                    }
+                  } catch {
+                    // Continue to IndexedDB fallback
+                  }
+                }
                 void resolveMediaFallback(post.videoUrl).then((alt) => {
                   if (alt) setFallbackVideoUrl(alt);
                 });
+              }
+            }}
+            onLoadedMetadata={() => {
+              const el = videoRef.current;
+              if (el && Number.isFinite(el.duration) && el.duration > 0) {
+                setVideoDurationSec(el.duration);
               }
             }}
             onCanPlay={() => {
@@ -1496,6 +1631,12 @@ function ReelCard({
             onTimeUpdate={() => {
               const el = videoRef.current;
               if (!el) return;
+              if (!scrubbing) {
+                setVideoTimeSec(el.currentTime || 0);
+                if (Number.isFinite(el.duration) && el.duration > 0) {
+                  setVideoDurationSec(el.duration);
+                }
+              }
               const startSec = post.trimStartSec ?? 0;
               const endSec = post.trimEndSec;
               if (el.currentTime < startSec) {
@@ -1803,6 +1944,50 @@ function ReelCard({
         </div>
       )}
 
+      {/* TikTok Interactive Seek / Scrub Progress Bar */}
+      {!clearDisplay && isActive && effectiveVideoUrl && !isKineticReel && !hasSlides && videoDurationSec > 0 && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-[64px] md:bottom-0 left-0 right-0 z-30 px-2 pb-1 pt-2 group"
+        >
+          {scrubbing && (
+            <div className="mb-2 mx-auto w-fit px-3 py-1 rounded-full bg-black/80 border border-white/15 text-xs font-bold text-white tabular-nums shadow-lg">
+              {formatScrubClock(videoTimeSec)} / {formatScrubClock(videoDurationSec)}
+            </div>
+          )}
+          <div className="relative h-2 flex items-center">
+            <div className="w-full h-[3px] group-hover:h-[5px] bg-white/25 rounded-full overflow-hidden transition-all">
+              <div
+                className="h-full bg-white rounded-full"
+                style={{
+                  width: `${Math.min(100, Math.max(0, (videoTimeSec / Math.max(0.1, videoDurationSec)) * 100))}%`,
+                }}
+              />
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={videoDurationSec}
+              step={0.1}
+              value={Math.min(videoDurationSec, videoTimeSec)}
+              aria-label="Seek video timeline"
+              onMouseDown={() => setScrubbing(true)}
+              onTouchStart={() => setScrubbing(true)}
+              onMouseUp={() => setScrubbing(false)}
+              onTouchEnd={() => setScrubbing(false)}
+              onChange={(e) => {
+                const nextSec = Number(e.target.value);
+                setVideoTimeSec(nextSec);
+                if (videoRef.current) {
+                  videoRef.current.currentTime = nextSec;
+                }
+              }}
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+            />
+          </div>
+        </div>
+      )}
+
       {/* Exit Clear Display Floating Button */}
       {clearDisplay && (
         <button
@@ -1852,6 +2037,15 @@ function ReelCard({
                     label: 'Download',
                     icon: <Download className="w-5 h-5 text-white" />,
                     onClick: handleRealDownload,
+                  },
+                  {
+                    id: 'use_sound',
+                    label: 'Use sound',
+                    icon: <Music className="w-5 h-5 text-[#FE2C55]" />,
+                    onClick: () => {
+                      setLongPressMenuOpen(false);
+                      onUseSound();
+                    },
                   },
                   {
                     id: 'story',

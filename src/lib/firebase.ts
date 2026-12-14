@@ -4,7 +4,9 @@ import { doc, getDocFromServer, getFirestore, initializeFirestore } from 'fireba
 import type { Firestore } from 'firebase/firestore';
 import bundledConfig from '../../firebase-applet-config.json';
 
-const env = import.meta.env;
+const env = (
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {}
+) as Record<string, string | undefined>;
 
 const customProjectId = (env.VITE_FIREBASE_PROJECT_ID as string) || '';
 const usingCustomProject = Boolean(customProjectId && customProjectId !== bundledConfig.projectId);

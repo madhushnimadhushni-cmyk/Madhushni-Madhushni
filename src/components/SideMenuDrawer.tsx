@@ -30,7 +30,7 @@ interface SideMenuDrawerProps {
   onChangeLanguage: (lang: LanguageCode) => void;
   onOpenRecharge: () => void;
   onOpenWithdraw: () => void;
-  onNavigateCreatorStudio: () => void;
+  onNavigateCreatorStudio: (tab?: 'rewards' | 'earn') => void;
   onNavigateSettings: () => void;
   onNotify: (msg: string) => void;
 }
@@ -149,6 +149,26 @@ export function SideMenuDrawer({
                       className="w-full min-h-[36px] bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
                     >
                       Withdraw Earnings
+                    </button>
+                  </div>
+
+                  <div className="bg-[#121212] border border-amber-400/25 rounded-xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-white font-semibold">Daily Bonus &amp; Missions</span>
+                      <span className="text-[11px] font-bold text-amber-300">+Coins / 💎</span>
+                    </div>
+                    <p className="text-[11px] text-[#A1A1AA]">
+                      Check in daily, complete creator missions, and invite friends to earn extra rewards.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onNavigateCreatorStudio('earn');
+                      }}
+                      className="w-full min-h-[36px] bg-gradient-to-r from-[#FE2C55] to-amber-500 hover:opacity-95 text-white text-xs font-bold rounded-lg transition-opacity cursor-pointer"
+                    >
+                      Daily Check-In &amp; Earn
                     </button>
                   </div>
                 </div>

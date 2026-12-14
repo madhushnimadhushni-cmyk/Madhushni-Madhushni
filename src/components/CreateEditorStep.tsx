@@ -19,6 +19,7 @@ import {
   getCameraFilterClass,
   PlacedSticker,
 } from '../utils/creationHelpers';
+import { buildYouTubeEmbedUrl } from '../services/youtubeSearchService';
 
 const EDIT_STICKERS = ['🔥', '❤️', '😂', '🇱🇰', '✨', '🎵', '💯', '👑', '🌴', '🏏', '🎉', '💥'];
 
@@ -210,7 +211,18 @@ export function CreateEditorStep({
 
         {/* 9:16 Media Canvas */}
         <div className="relative rounded-2xl overflow-hidden aspect-[9/16] h-full max-h-[56vh] md:max-h-[76vh] w-auto bg-black border border-white/15 shadow-2xl">
-          {selectedIsImage && previewUrl ? (
+          {previewUrl?.startsWith('youtube://') ? (
+            <iframe
+              src={buildYouTubeEmbedUrl(previewUrl.slice(10), {
+                autoplay: true,
+                muted: muteOriginalAudio,
+                loop: true,
+              })}
+              title="YouTube clip editor preview"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              className={`w-full h-full border-0 ${filterCss}`}
+            />
+          ) : selectedIsImage && previewUrl ? (
             <img
               src={previewUrl}
               alt="Edited creation preview"

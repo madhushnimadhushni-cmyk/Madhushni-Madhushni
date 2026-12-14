@@ -11,6 +11,7 @@ import {
 } from '../services/firestoreService';
 import { startPayHereCheckout } from '../services/payhereService';
 import { WALLET_UPDATED_EVENT } from '../services/monetizationService';
+import { useBackHandler } from '../utils/backNavigation';
 
 export interface CoinPackage {
   id: string;
@@ -58,6 +59,9 @@ export function RechargeModal({ currentUser, onClose, onNotify }: RechargeModalP
     null
   );
   const [processing, setProcessing] = useState(false);
+
+  useBackHandler(Boolean(liveCheckoutUrl), () => setLiveCheckoutUrl(null), 62);
+  useBackHandler(true, onClose, 60);
 
   useEffect(() => {
     const unsubCfg = observePlatformConfig(setConfig);

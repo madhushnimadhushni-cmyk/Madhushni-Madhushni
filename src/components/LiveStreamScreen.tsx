@@ -11,6 +11,7 @@ import {
 import { LanguageCode, LiveComment, LiveRoom, UserProfile, VideoPost } from '../types';
 import { TRANSLATIONS } from '../i18n/translations';
 import { GiftDrawer } from './GiftDrawer';
+import { useBackHandler } from '../utils/backNavigation';
 
 interface LiveStreamScreenProps {
   roomId: string;
@@ -77,6 +78,11 @@ export function LiveStreamScreen({
     streamRef.current?.getTracks().forEach((tr) => tr.stop());
     onExit();
   };
+
+  useBackHandler(giftDrawerOpen, () => setGiftDrawerOpen(false), 60);
+  useBackHandler(true, () => {
+    void handleClose();
+  }, 45);
 
   const handleSend = async () => {
     if (!commentText.trim()) return;

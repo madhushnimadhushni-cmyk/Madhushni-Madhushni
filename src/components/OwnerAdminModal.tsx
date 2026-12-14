@@ -74,6 +74,7 @@ import {
   VideoPost,
   WalletTransaction,
 } from '../types';
+import { useBackHandler } from '../utils/backNavigation';
 
 interface OwnerAdminModalProps {
   currentUser: UserProfile | null;
@@ -137,6 +138,7 @@ interface ServerLedgerSummary {
 }
 
 export function OwnerAdminModal({ onClose, onNotify }: OwnerAdminModalProps) {
+  useBackHandler(true, onClose, 65);
   const [statusLoading, setStatusLoading] = useState(true);
   const [needsClaim, setNeedsClaim] = useState(false);
   const [pinEnvConfigured, setPinEnvConfigured] = useState(false);
